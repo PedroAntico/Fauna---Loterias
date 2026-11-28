@@ -2,25 +2,28 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.0.0
+LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.1.0
 
-EVOLUÇÃO v2.0.0 → v3.0.0:
-  ✅ PATCH 1.1  CombinationDelayAnalyzer usa CONCURSO REAL (não índice do CSV)
-  ✅ PATCH 1.2  Deduplicação obrigatória (bloqueia se dezenas divergirem)
-  ✅ PATCH 1.3  prize_mode='historical' NUNCA cai para simulado
-                 (levantamento de MissingPrizeError; concurso excluído)
-  ✅ PATCH 1.4  Teste bilateral + IC bilateral alinhados
-  ✅ NOVO       AdaptiveStructuralProfile (fixas/semifixas/excluídas/faixas
-                 + janelas recent/weighted/full/manual + distance/passes)
-  ✅ NOVO       FixedNumberAnalyzer (fixas × estrutura condicional)
-  ✅ NOVO       StructuralPatternAnalyzer (runs, finais, distâncias, repetições)
-  ✅ NOVO       AdaptiveGameScorer (pontua candidatos por distância)
-  ✅ NOVO       Menu 9/10/11 + _run_adaptive_backtest walk-forward
+EVOLUÇÃO v3.0.0 → v3.1.0:
+  ✅ PATCH A.1  weighted usa BLOCOS NÃO SOBREPOSTOS com variância/quantis
+                 corretos por bloco (não média de quantis)
+  ✅ PATCH A.2  CycleAnalyzer usa CONCURSO REAL (não índice)
+  ✅ PATCH A.3  Validação NÃO-SILENCIOSA de fixas/semifixas/excluídas
+                 (fixa∩excluída, min>max, duplicatas → ABORTA)
+  ✅ PATCH A.4  Amostra financeira harmonizada: n_testados, n_com_premio,
+                 n_apostas_financeiras, ROI sobre amostra correta
+  ✅ PATCH A.4  holm_correction para múltiplas comparações
+  ✅ PATCH A.5  Mesma pool para scored vs unscored no backtest adaptativo
+  ✅ PATCH A.6  Amostra vazia em adjacent_distances retorna None
+  ✅ NOVO       LineColumnAnalyzer completo (volante 5×5, 5 linhas × 5 cols)
+                 - padrões posicionais, ordenados, conjuntos, condições
+                 - P(posição) = ∏ C(5, rᵢ) / C(25, 15)
+                 - exports CSV
+  ✅ NOVO       Menu 12 integrado + relatório completo inclui 5×5
 
 AVISO MATEMÁTICO:
-  Atraso NÃO é previsão. P(k-comb) = C(25-k,15-k)/C(25,15) é constante
-  em sorteio justo. Intervalo atual é CENSURADO (em andamento) e não
-  entra em média/desvio dos intervalos concluídos.
+  Atraso NÃO é previsão. P(k-comb) e P(posição) são referências
+  combinatórias. Frequência histórica é descritiva, não preditiva.
 """
 
 import os
@@ -45,19 +48,30 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 # ============================================================
 # CONSTANTES
 # ============================================================
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 PRIMES = {2, 3, 5, 7, 11, 13, 17, 19, 23}
 MOLDURA = {1, 2, 3, 4, 5, 6, 10, 11, 15, 16, 20, 21, 22, 23, 24, 25}
 CENTRO = {7, 8, 9, 12, 13, 14, 17, 18, 19}
 FIBONACCI = {1, 2, 3, 5, 8, 13, 21}
-GRUPOS = {
-    'G1': set(range(1, 6)),
-    'G2': set(range(6, 11)),
-    'G3': set(range(11, 16)),
-    'G4': set(range(16, 21)),
-    'G5': set(range(21, 26)),
+
+# Volante 5×5 — linhas horizontais
+LINHAS = {
+    'L1': {1, 2, 3, 4, 5},
+    'L2': {6, 7, 8, 9, 10},
+    'L3': {11, 12, 13, 14, 15},
+    'L4': {16, 17, 18, 19, 20},
+    'L5': {21, 22, 23, 24, 25},
 }
+# Volante 5×5 — colunas verticais
+COLUNAS = {
+    'C1': {1, 6, 11, 16, 21},
+    'C2': {2, 7, 12, 17, 22},
+    'C3': {3, 8, 13, 18, 23},
+    'C4': {4, 9, 14, 19, 24},
+    'C5': {5, 10, 15, 20, 25},
+}
+GRUPOS = LINHAS  # compat
 
 SIMULATED_PRIZE_TABLE = {11: 6.0, 12: 12.0, 13: 30.0, 14: 1500.0, 15: 1800000.0}
 SIMULATED_CUSTO = 3.5
@@ -146,11 +160,6 @@ def load_all_contests(csv_file=CSV_RESULTS, verbose=True):
 
 
 def dedupe_contests(contests):
-    """
-    PATCH 1.2: deduplica por concurso.
-    - Idêntico → descarta silenciosamente.
-    - Divergente → ValueError (erro bloqueante).
-    """
     by_conc = {}
     conflicts = []
     for c in contests:
@@ -240,15 +249,26 @@ def load_historical_prizes(csv_file=CSV_PRIZES, verbose=True):
     return table if table else None
 
 
+def holm_correction(p_values):
+    """Holm-Bonferroni. Retorna np.array com p ajustados."""
+    p = np.asarray(p_values, dtype=float)
+    n = len(p)
+    if n == 0:
+        return p
+    order = np.argsort(p)
+    adjusted = np.empty(n)
+    running = 0.0
+    for rank, idx in enumerate(order):
+        val = min(1.0, p[idx] * (n - rank))
+        running = max(running, val)
+        adjusted[idx] = running
+    return adjusted
+
+
 # ============================================================
-# 1. COMBINATÓRIA — ATRASO (PATCH 1.1: usa CONCURSO real)
+# 1. ATRASO DE k-COMBINAÇÕES (concurso real)
 # ============================================================
 class CombinationDelayAnalyzer:
-    """
-    Atraso por k-subconjunto. Mede distância em CONCURSOS reais,
-    não em linhas do CSV. Gaps concluídos entram em μ/σ; atraso atual
-    é intervalo CENSURADO (em andamento).
-    """
     NAMES = {3: 'TRINCAS', 4: 'QUADRAS', 5: 'QUINAS', 6: 'SENAS'}
 
     def __init__(self, contests, k=3):
@@ -275,16 +295,12 @@ class CombinationDelayAnalyzer:
                 s = stats.get(combo)
                 if s is None:
                     stats[combo] = {
-                        'count': 1,
-                        'first_conc': conc,
-                        'last_conc': conc,
-                        'max_gap': 0,
-                        'gap_count': 0,
-                        'mean_gap': 0.0,
-                        'M2': 0.0,
+                        'count': 1, 'first_conc': conc, 'last_conc': conc,
+                        'max_gap': 0, 'gap_count': 0,
+                        'mean_gap': 0.0, 'M2': 0.0,
                     }
                 else:
-                    gap = conc - s['last_conc']  # concursos reais
+                    gap = conc - s['last_conc']
                     s['count'] += 1
                     s['gap_count'] += 1
                     gc = s['gap_count']
@@ -465,7 +481,7 @@ def _struct_features(dz):
     moldura = sum(1 for x in d if x in MOLDURA)
     fibo = sum(1 for x in d if x in FIBONACCI)
     grupos_vec = [sum(1 for x in d if x in GRUPOS[g])
-                  for g in ('G1', 'G2', 'G3', 'G4', 'G5')]
+                  for g in ('L1', 'L2', 'L3', 'L4', 'L5')]
     return {
         'pares': pares, 'impares': 15 - pares,
         'primos': primos, 'moldura': moldura, 'centro': 15 - moldura,
@@ -538,35 +554,38 @@ class StructuralAnalyzer:
 
 
 # ============================================================
-# 3. CICLOS E GRUPOS (máquina de 3 estados)
+# 3. CICLOS — concurso real (PATCH A.2)
 # ============================================================
 class CycleAnalyzer:
     def __init__(self, contests):
         self.contests = contests
 
     def group_coverage_cycles(self):
+        concursos = [c['concurso'] for c in self.contests]
         out = {}
         for gname, gset in GRUPOS.items():
             cycles = []
             seen = set()
-            partial_start = None
+            partial_start_idx = None
             last_complete_idx = None
 
             for idx, c in enumerate(self.contests):
                 present = gset & set(c['dezenas'])
                 if present:
-                    if partial_start is None:
-                        partial_start = idx
+                    if partial_start_idx is None:
+                        partial_start_idx = idx
                     seen |= present
                     if seen >= gset:
-                        cycles.append(idx - partial_start + 1)
+                        dur = concursos[idx] - concursos[partial_start_idx] + 1
+                        cycles.append(dur)
                         seen = set()
-                        partial_start = None
+                        partial_start_idx = None
                         last_complete_idx = idx
 
-            if partial_start is not None:
+            if partial_start_idx is not None:
                 state = 'in_progress'
-                current_partial = len(self.contests) - partial_start
+                current_partial = (concursos[-1]
+                                   - concursos[partial_start_idx] + 1)
                 current_seen = sorted(seen)
                 missing = sorted(gset - seen)
             else:
@@ -577,7 +596,7 @@ class CycleAnalyzer:
                 missing = sorted(gset)
 
             concursos_desde_ultima = (
-                len(self.contests) - 1 - last_complete_idx
+                concursos[-1] - concursos[last_complete_idx]
                 if last_complete_idx is not None else None)
 
             out[gname] = {
@@ -587,7 +606,9 @@ class CycleAnalyzer:
                 'median': float(np.median(cycles)) if cycles else None,
                 'max': int(max(cycles)) if cycles else None,
                 'min': int(min(cycles)) if cycles else None,
-                'last_complete_idx': last_complete_idx,
+                'last_complete_concurso': (
+                    concursos[last_complete_idx]
+                    if last_complete_idx is not None else None),
                 'concursos_desde_ultima_completa': concursos_desde_ultima,
                 'current_partial': current_partial,
                 'current_seen': current_seen,
@@ -630,7 +651,7 @@ class CycleAnalyzer:
         print("🔄 CICLOS E GRUPOS")
         print(f"{'='*100}")
 
-        print("\n   Ciclos de cobertura por grupo:")
+        print("\n   Ciclos de cobertura por grupo (concursos REAIS):")
         for g, d in self.group_coverage_cycles().items():
             print(f"     {g}: estado={d['state']}  "
                   f"completos={d['n_cycles']}  μ={d['mean']}  máx={d['max']}  "
@@ -655,7 +676,7 @@ class CycleAnalyzer:
 
 
 # ============================================================
-# 4. PERFIL SIMPLES (compat com v2.0)
+# 4. PERFIL SIMPLES (compat)
 # ============================================================
 class StructuralProfile:
     def __init__(self, contests, window=100, pct=(25, 75)):
@@ -677,19 +698,9 @@ class StructuralProfile:
 
 
 # ============================================================
-# 5b. ADAPTIVE STRUCTURAL PROFILE (novo v3.0)
+# 5b. ADAPTIVE STRUCTURAL PROFILE (weighted no_overlap)
 # ============================================================
 class AdaptiveStructuralProfile:
-    """
-    Perfil configurável com fixas/semifixas/excluídas, faixas adaptativas
-    por feature e distância normalizada.
-
-    window_mode:
-      'recent'   → últimos `n` concursos (default 100)
-      'weighted' → mistura ponderada de janelas (default 30/100/300)
-      'full'     → todo o histórico
-      'manual'   → faixas fornecidas pelo usuário
-    """
     FEATURE_KEYS = ('pares', 'moldura', 'primos', 'soma', 'amplitude', 'fibo')
 
     def __init__(self, contests, fixas=None, semifixas=None,
@@ -745,32 +756,59 @@ class AdaptiveStructuralProfile:
                 source[key] = f"{self.window_mode}:{len(feats)}"
 
         elif self.window_mode == 'weighted':
-            acc_mu = {k: 0.0 for k in self.FEATURE_KEYS}
-            acc_var = {k: 0.0 for k in self.FEATURE_KEYS}
-            acc_p25 = {k: 0.0 for k in self.FEATURE_KEYS}
-            acc_p75 = {k: 0.0 for k in self.FEATURE_KEYS}
-            w_sum = 0.0
+            # Blocos NÃO SOBREPOSTOS (patch A.1)
+            n_total = len(self.contests)
+            slices = []
+            prev = 0
             for n, w in self.janelas:
-                feats = self._features_of(self._slice_for(n))
-                if not feats:
+                cur = min(n, n_total)
+                if cur <= prev:
                     continue
-                w_sum += w
-                for key in self.FEATURE_KEYS:
-                    vals = np.array([f[key] for f in feats], dtype=float)
-                    acc_mu[key] += w * vals.mean()
-                    acc_var[key] += w * (vals.std(ddof=0) ** 2)
-                    acc_p25[key] += w * np.percentile(vals, 25)
-                    acc_p75[key] += w * np.percentile(vals, 75)
-            if w_sum == 0:
+                block = self.contests[n_total - cur: n_total - prev]
+                slices.append((block, w))
+                prev = cur
+            if not slices:
                 raise ValueError("janelas inválidas em window_mode='weighted'")
+
+            per_contest = []  # (feat_dict, weight)
+            for block, w in slices:
+                if not block:
+                    continue
+                wc = w / len(block)
+                for c in block:
+                    per_contest.append((_struct_features(c['dezenas']), wc))
+
+            w_sum = sum(wc for _, wc in per_contest)
+            if w_sum == 0:
+                raise ValueError("pesos nulos em window_mode='weighted'")
+
             for key in self.FEATURE_KEYS:
-                mu = acc_mu[key] / w_sum
-                sd = (acc_var[key] / w_sum) ** 0.5
-                ranges[key] = (int(round(acc_p25[key] / w_sum)),
-                               int(round(acc_p75[key] / w_sum)))
+                vals = np.array([feat[key] for feat, _ in per_contest],
+                                dtype=float)
+                wts = np.array([wc for _, wc in per_contest], dtype=float)
+                wts = wts / wts.sum()
+                mu = float(np.sum(vals * wts))
+                var = float(np.sum(wts * (vals - mu) ** 2))
+                sd = max(1e-9, var ** 0.5)
+
+                order = np.argsort(vals)
+                v_sorted = vals[order]
+                w_sorted = wts[order]
+                cum = np.cumsum(w_sorted)
+
+                def _wquantile(q):
+                    idx = int(np.searchsorted(cum, q))
+                    idx = min(idx, len(v_sorted) - 1)
+                    return float(v_sorted[idx])
+
+                lo = int(round(_wquantile(self.pct[0] / 100.0)))
+                hi = int(round(_wquantile(self.pct[1] / 100.0)))
+
+                ranges[key] = (lo, hi)
                 center[key] = mu
-                scale[key] = max(1.0, sd)
-                source[key] = f"weighted:{[n for n, _ in self.janelas]}"
+                scale[key] = sd
+                blocks_sizes = [len(b) for b, _ in slices]
+                source[key] = f"weighted_no_overlap:{blocks_sizes}"
 
         self.ranges = ranges
         self.center = center
@@ -793,13 +831,8 @@ class AdaptiveStructuralProfile:
         return True
 
     def distance(self, game):
-        """
-        Distância normalizada. 0 = perfeito. Fixas faltando ou excluídas
-        presentes somam penalidade de +10 (praticamente rejeita).
-        """
         gs = set(game)
         d = 0.0
-
         if not set(self.fixas).issubset(gs):
             d += 10.0
         if gs & set(self.excluidas):
@@ -851,7 +884,7 @@ class AdaptiveStructuralProfile:
 
 
 # ============================================================
-# 5c. FIXED NUMBER ANALYZER (novo v3.0)
+# 5c. FIXED NUMBER ANALYZER
 # ============================================================
 class FixedNumberAnalyzer:
     def __init__(self, contests, fixas):
@@ -926,13 +959,18 @@ class FixedNumberAnalyzer:
 
 
 # ============================================================
-# 5d. STRUCTURAL PATTERN ANALYZER (novo v3.0)
+# 5d. STRUCTURAL PATTERN ANALYZER (empty sample fix)
 # ============================================================
 class StructuralPatternAnalyzer:
     def __init__(self, contests):
         self.contests = contests
 
     def consecutive_runs(self):
+        if not self.contests:
+            return {'max_run': {'mean': None, 'std': None, 'p50': None,
+                                'max': None, 'distribution': {}},
+                    'n_pares_cons': {'mean': None, 'std': None, 'p50': None,
+                                     'max': None, 'distribution': {}}}
         max_runs = []
         n_pairs_cons = []
         for c in self.contests:
@@ -948,6 +986,7 @@ class StructuralPatternAnalyzer:
             max_runs.append(mx)
             n_pairs_cons.append(sum(1 for i in range(len(d)-1)
                                     if d[i+1] - d[i] == 1))
+
         def _stat(vals):
             arr = np.array(vals, dtype=float)
             return {
@@ -977,7 +1016,10 @@ class StructuralPatternAnalyzer:
             d = sorted(c['dezenas'])
             for i in range(len(d) - 1):
                 all_dist.append(d[i+1] - d[i])
-        arr = np.array(all_dist, dtype=float) if all_dist else np.array([0.0])
+        if not all_dist:
+            return {'n': 0, 'mean': None, 'p50': None, 'max': None,
+                    'distribution': {}}
+        arr = np.array(all_dist, dtype=float)
         return {'n': len(all_dist),
                 'mean': float(arr.mean()),
                 'p50': float(np.percentile(arr, 50)),
@@ -1008,12 +1050,14 @@ class StructuralPatternAnalyzer:
         print(f"{'='*100}")
 
         cons = self.consecutive_runs()
-        print(f"\n   Runs consecutivos:")
-        print(f"     max_run      : μ={cons['max_run']['mean']:.2f} "
-              f"P50={cons['max_run']['p50']:.0f} máx={cons['max_run']['max']}")
-        print(f"     n_pares_cons : μ={cons['n_pares_cons']['mean']:.2f} "
-              f"P50={cons['n_pares_cons']['p50']:.0f} "
-              f"máx={cons['n_pares_cons']['max']}")
+        if cons['max_run']['mean'] is not None:
+            print(f"\n   Runs consecutivos:")
+            print(f"     max_run      : μ={cons['max_run']['mean']:.2f} "
+                  f"P50={cons['max_run']['p50']:.0f} "
+                  f"máx={cons['max_run']['max']}")
+            print(f"     n_pares_cons : μ={cons['n_pares_cons']['mean']:.2f} "
+                  f"P50={cons['n_pares_cons']['p50']:.0f} "
+                  f"máx={cons['n_pares_cons']['max']}")
 
         finais = self.final_digits()
         print(f"\n   Terminações (0..9):")
@@ -1021,8 +1065,11 @@ class StructuralPatternAnalyzer:
             print(f"     final {d}: {f*100:>5.2f}%")
 
         adj = self.adjacent_distances()
-        print(f"\n   Distâncias adjacentes: μ={adj['mean']:.2f} "
-              f"P50={adj['p50']:.0f} máx={adj['max']:.0f}")
+        if adj['n'] > 0:
+            print(f"\n   Distâncias adjacentes: μ={adj['mean']:.2f} "
+                  f"P50={adj['p50']:.0f} máx={adj['max']:.0f}  (n={adj['n']})")
+        else:
+            print(f"\n   Distâncias adjacentes: (amostra vazia)")
 
         rep = self.repeated_from_previous()
         if rep.get('mean') is not None:
@@ -1031,7 +1078,7 @@ class StructuralPatternAnalyzer:
 
 
 # ============================================================
-# 5e. ADAPTIVE GAME SCORER (novo v3.0)
+# 5e. ADAPTIVE GAME SCORER
 # ============================================================
 class AdaptiveGameScorer:
     def __init__(self, profile):
@@ -1053,19 +1100,425 @@ class AdaptiveGameScorer:
 
 
 # ============================================================
-# 6. GERADORES BASELINE + ADAPTADOR v49.5
+# 5f. LINE / COLUMN ANALYZER (v3.1 — volante 5×5)
+# ============================================================
+class LineColumnAnalyzer:
+    """
+    Analisa o volante 5×5:
+      - distribuição L1..L5, C1..C5 por concurso
+      - padrões posicionais e ordenados
+      - P(posição) = ∏ C(5, rᵢ) / C(25, 15)
+      - atraso/intervalos com concurso real
+      - padrões conjuntos linha×coluna
+      - condições condicionais
+
+    ⚠️  Atraso NÃO é previsão. Frequência histórica é descritiva.
+    """
+    def __init__(self, contests):
+        self.contests = contests
+        self.feats = [self._per_concurso(c) for c in contests]
+
+    def _per_concurso(self, c):
+        dz = set(c['dezenas'])
+        linhas = tuple(len(dz & LINHAS[k])
+                       for k in ('L1', 'L2', 'L3', 'L4', 'L5'))
+        colunas = tuple(len(dz & COLUNAS[k])
+                        for k in ('C1', 'C2', 'C3', 'C4', 'C5'))
+        return {
+            'concurso': c['concurso'],
+            'linhas': linhas, 'colunas': colunas,
+            'linhas_sorted': tuple(sorted(linhas, reverse=True)),
+            'colunas_sorted': tuple(sorted(colunas, reverse=True)),
+            'linhas_vazias': sum(1 for x in linhas if x == 0),
+            'colunas_vazias': sum(1 for x in colunas if x == 0),
+            'linhas_completas': sum(1 for x in linhas if x == 5),
+            'colunas_completas': sum(1 for x in colunas if x == 5),
+            'max_linha': max(linhas),
+            'max_coluna': max(colunas),
+        }
+
+    @staticmethod
+    def theoretical_prob(pattern):
+        if sum(pattern) != 15:
+            return 0.0
+        if any(r < 0 or r > 5 for r in pattern):
+            return 0.0
+        num = 1
+        for r in pattern:
+            num *= comb(5, r)
+        return num / comb(25, 15)
+
+    def pattern_stats(self, which='linhas'):
+        concursos = [c['concurso'] for c in self.contests]
+        stats = {}
+        for idx, f in enumerate(self.feats):
+            pat = f[which]
+            s = stats.get(pat)
+            if s is None:
+                stats[pat] = {
+                    'count': 1, 'first_conc': concursos[idx],
+                    'last_conc': concursos[idx],
+                    'gaps': [], 'max_gap': 0,
+                }
+            else:
+                gap = concursos[idx] - s['last_conc']
+                s['count'] += 1
+                s['gaps'].append(gap)
+                if gap > s['max_gap']:
+                    s['max_gap'] = gap
+                s['last_conc'] = concursos[idx]
+        return stats, concursos
+
+    def ranking(self, which='linhas', min_count=1, method='delay'):
+        stats, concursos = self.pattern_stats(which)
+        if not concursos:
+            return []
+        last_conc = concursos[-1]
+        n_total = len(concursos)
+        rows = []
+        for pat, s in stats.items():
+            if s['count'] < min_count:
+                continue
+            delay = last_conc - s['last_conc']
+            gaps = s['gaps']
+            mu = float(np.mean(gaps)) if gaps else None
+            sd = float(np.std(gaps, ddof=1)) if len(gaps) > 1 else None
+
+            if method == 'delay':
+                score = delay
+            elif method == 'z_score':
+                score = ((delay - mu) / sd
+                         if (mu is not None and sd and sd > 0) else None)
+            elif method == 'ratio':
+                score = (delay / mu) if (mu and mu > 0) else None
+            else:
+                raise ValueError(f"method inválido: {method}")
+            if score is None:
+                continue
+
+            p_teo = (self.theoretical_prob(pat)
+                     if which in ('linhas', 'colunas') else None)
+            exp_count = p_teo * n_total if p_teo is not None else None
+            rows.append({
+                'pattern': pat, 'count': s['count'],
+                'freq': s['count'] / n_total,
+                'last_conc': s['last_conc'], 'current_delay': delay,
+                'mean_gap': mu, 'std_gap': sd, 'max_gap': s['max_gap'],
+                'n_gaps': len(gaps),
+                'p_teo': p_teo, 'exp_count': exp_count,
+                'obs_vs_exp': (s['count'] / exp_count
+                               if exp_count and exp_count > 0 else None),
+                'score': float(score), 'method': method,
+            })
+        rows.sort(key=lambda r: r['score'], reverse=True)
+        return rows
+
+    def joint_stats(self):
+        concursos = [c['concurso'] for c in self.contests]
+        joint = defaultdict(lambda: {'count': 0, 'last_conc': None,
+                                     'gaps': [], 'max_gap': 0})
+        last_seen = {}
+        for idx, f in enumerate(self.feats):
+            key = (f['linhas'], f['colunas'])
+            conc = concursos[idx]
+            s = joint[key]
+            s['count'] += 1
+            if key in last_seen:
+                gap = conc - last_seen[key]
+                s['gaps'].append(gap)
+                if gap > s['max_gap']:
+                    s['max_gap'] = gap
+            s['last_conc'] = conc
+            last_seen[key] = conc
+        return joint, concursos
+
+    def joint_ranking(self, top_n=20, min_count=1):
+        joint, concursos = self.joint_stats()
+        if not concursos:
+            return []
+        last_conc = concursos[-1]
+        n_total = len(concursos)
+        rows = []
+        for key, s in joint.items():
+            if s['count'] < min_count:
+                continue
+            delay = last_conc - s['last_conc']
+            gaps = s['gaps']
+            mu = float(np.mean(gaps)) if gaps else None
+            sd = float(np.std(gaps, ddof=1)) if len(gaps) > 1 else None
+            rows.append({
+                'linhas': key[0], 'colunas': key[1],
+                'count': s['count'], 'freq': s['count'] / n_total,
+                'last_conc': s['last_conc'], 'current_delay': delay,
+                'mean_gap': mu, 'std_gap': sd, 'max_gap': s['max_gap'],
+                'n_gaps': len(gaps),
+            })
+        rows.sort(key=lambda r: r['current_delay'], reverse=True)
+        return rows[:top_n]
+
+    def conditioning(self, condition_fn, description="condição"):
+        hits = [f for f in self.feats if condition_fn(f)]
+        n_total = len(self.feats)
+        n_hits = len(hits)
+        out = {'description': description, 'n_total': n_total,
+               'n_hits': n_hits,
+               'rate': n_hits / n_total if n_total else 0.0}
+        if not hits:
+            return out
+        lin_agg = np.zeros(5)
+        col_agg = np.zeros(5)
+        for f in hits:
+            for i, v in enumerate(f['linhas']):
+                lin_agg[i] += v
+            for i, v in enumerate(f['colunas']):
+                col_agg[i] += v
+        out['linhas_mean_per_concurso'] = (lin_agg / n_hits).tolist()
+        out['colunas_mean_per_concurso'] = (col_agg / n_hits).tolist()
+        out['linhas_dist'] = [defaultdict(int) for _ in range(5)]
+        out['colunas_dist'] = [defaultdict(int) for _ in range(5)]
+        for f in hits:
+            for i, v in enumerate(f['linhas']):
+                out['linhas_dist'][i][v] += 1
+            for i, v in enumerate(f['colunas']):
+                out['colunas_dist'][i][v] += 1
+        return out
+
+    def print_full_report(self, top_n=10):
+        print(f"\n{'='*100}")
+        print("🔲 LINHAS E COLUNAS (volante 5×5)")
+        print(f"{'='*100}")
+
+        n = len(self.feats)
+        print(f"\n   Total de concursos: {n}")
+        if n == 0:
+            return
+
+        print(f"\n   DISTRIBUIÇÃO POR LINHA (dezenas por concurso):")
+        for i in range(5):
+            vals = [f['linhas'][i] for f in self.feats]
+            print(f"     L{i+1}: μ={np.mean(vals):.2f}  "
+                  f"σ={np.std(vals):.2f}  máx={max(vals)}  "
+                  f"vazias={sum(1 for v in vals if v==0)}  "
+                  f"completas={sum(1 for v in vals if v==5)}")
+        print(f"\n   DISTRIBUIÇÃO POR COLUNA:")
+        for i in range(5):
+            vals = [f['colunas'][i] for f in self.feats]
+            print(f"     C{i+1}: μ={np.mean(vals):.2f}  "
+                  f"σ={np.std(vals):.2f}  máx={max(vals)}  "
+                  f"vazias={sum(1 for v in vals if v==0)}  "
+                  f"completas={sum(1 for v in vals if v==5)}")
+
+        for which in ('linhas', 'colunas'):
+            rows = self.ranking(which=which, method='delay', min_count=2)
+            print(f"\n   TOP {top_n} PADRÕES POSICIONAIS DE "
+                  f"{which.upper()} MAIS ATRASADOS:")
+            print(f"   {'padrão':<20} │ {'N':>4} │ {'freq%':>6} │ "
+                  f"{'atraso':>6} │ {'μ(gap)':>6} │ {'máx':>4} │ "
+                  f"{'P_teo%':>7} │ {'exp':>6}")
+            print("   " + "─" * 78)
+            for r in rows[:top_n]:
+                pat_str = '-'.join(str(x) for x in r['pattern'])
+                mu = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
+                pt = (f"{r['p_teo']*100:.2f}" if r['p_teo'] is not None else '—')
+                ex = (f"{r['exp_count']:.1f}" if r['exp_count'] is not None else '—')
+                print(f"   {pat_str:<20} │ {r['count']:>4} │ "
+                      f"{r['freq']*100:>6.2f} │ {r['current_delay']:>6} │ "
+                      f"{mu:>6} │ {r['max_gap']:>4} │ {pt:>7} │ {ex:>6}")
+
+        for which in ('linhas_sorted', 'colunas_sorted'):
+            rows = self.ranking(which=which, method='delay', min_count=2)
+            label = ("LINHAS (ordenado)" if 'linhas' in which
+                     else "COLUNAS (ordenado)")
+            print(f"\n   TOP {top_n} PADRÕES {label} MAIS ATRASADOS:")
+            print(f"   {'padrão':<20} │ {'N':>4} │ {'freq%':>6} │ "
+                  f"{'atraso':>6} │ {'μ(gap)':>6} │ {'máx':>4}")
+            print("   " + "─" * 62)
+            for r in rows[:top_n]:
+                pat_str = '-'.join(str(x) for x in r['pattern'])
+                mu = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
+                print(f"   {pat_str:<20} │ {r['count']:>4} │ "
+                      f"{r['freq']*100:>6.2f} │ {r['current_delay']:>6} │ "
+                      f"{mu:>6} │ {r['max_gap']:>4}")
+
+        print(f"\n   TOP {top_n} PADRÕES CONJUNTOS (linhas × colunas) "
+              f"MAIS ATRASADOS:")
+        print(f"   {'linhas':<12} {'colunas':<12} │ {'N':>4} │ "
+              f"{'freq%':>6} │ {'atraso':>6} │ {'μ(gap)':>6}")
+        print("   " + "─" * 62)
+        for r in self.joint_ranking(top_n=top_n, min_count=2):
+            lin = '-'.join(str(x) for x in r['linhas'])
+            col = '-'.join(str(x) for x in r['colunas'])
+            mu = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
+            print(f"   {lin:<12} {col:<12} │ {r['count']:>4} │ "
+                  f"{r['freq']*100:>6.2f} │ {r['current_delay']:>6} │ "
+                  f"{mu:>6}")
+
+        print(f"\n   CONDIÇÕES DE EXEMPLO:")
+        examples = [
+            ("L1 com 4 dezenas", lambda f: f['linhas'][0] == 4),
+            ("C1 com 4 dezenas", lambda f: f['colunas'][0] == 4),
+            ("Alguma linha completa", lambda f: f['linhas_completas'] >= 1),
+            ("Alguma coluna completa", lambda f: f['colunas_completas'] >= 1),
+            ("Linha vazia", lambda f: f['linhas_vazias'] >= 1),
+            ("Coluna vazia", lambda f: f['colunas_vazias'] >= 1),
+        ]
+        for desc, fn in examples:
+            c = self.conditioning(fn, desc)
+            if c['n_hits'] == 0:
+                print(f"     {desc}: 0 concursos")
+                continue
+            print(f"     {desc}: n={c['n_hits']} ({c['rate']*100:.2f}%)")
+            print(f"       μ linhas : "
+                  f"{[round(x, 2) for x in c['linhas_mean_per_concurso']]}")
+            print(f"       μ colunas: "
+                  f"{[round(x, 2) for x in c['colunas_mean_per_concurso']]}")
+
+        print(f"\n   ⚠️  Atraso NÃO é previsão. P(posição) é referência "
+              f"matemática. Frequência histórica é descritiva.")
+
+    def per_concurso_rows(self):
+        out = []
+        for f in self.feats:
+            out.append({
+                'concurso': f['concurso'],
+                'L1': f['linhas'][0], 'L2': f['linhas'][1],
+                'L3': f['linhas'][2], 'L4': f['linhas'][3],
+                'L5': f['linhas'][4],
+                'C1': f['colunas'][0], 'C2': f['colunas'][1],
+                'C3': f['colunas'][2], 'C4': f['colunas'][3],
+                'C5': f['colunas'][4],
+                'linhas_vazias': f['linhas_vazias'],
+                'colunas_vazias': f['colunas_vazias'],
+                'linhas_completas': f['linhas_completas'],
+                'colunas_completas': f['colunas_completas'],
+                'max_linha': f['max_linha'],
+                'max_coluna': f['max_coluna'],
+                'linhas_pattern': '-'.join(str(x) for x in f['linhas']),
+                'colunas_pattern': '-'.join(str(x) for x in f['colunas']),
+            })
+        return out
+
+    def export_csvs(self, out_dir=None):
+        out_dir = out_dir or os.path.dirname(os.path.abspath(__file__))
+        files = []
+
+        p = os.path.join(out_dir, 'linhas_colunas_por_concurso.csv')
+        rows = self.per_concurso_rows()
+        if rows:
+            with open(p, 'w', newline='', encoding='utf-8') as f:
+                w = csv.DictWriter(f, fieldnames=list(rows[0].keys())
+                                   + ['version'])
+                w.writeheader()
+                for r in rows:
+                    w.writerow({**r, 'version': VERSION})
+            files.append(p)
+            print(f"   💾 {p}")
+
+        for which in ('linhas', 'colunas', 'linhas_sorted', 'colunas_sorted'):
+            rk = self.ranking(which=which, method='delay', min_count=1)
+            p = os.path.join(out_dir, f'atrasos_{which}.csv')
+            with open(p, 'w', newline='', encoding='utf-8') as f:
+                w = csv.writer(f)
+                w.writerow(['pattern', 'count', 'freq', 'last_conc',
+                            'current_delay', 'mean_gap', 'std_gap',
+                            'max_gap', 'n_gaps', 'p_teo', 'exp_count',
+                            'obs_vs_exp', 'version'])
+                for r in rk:
+                    pat = '-'.join(str(x) for x in r['pattern'])
+                    w.writerow([pat, r['count'], round(r['freq'], 6),
+                                r['last_conc'], r['current_delay'],
+                                (round(r['mean_gap'], 4)
+                                 if r['mean_gap'] is not None else None),
+                                (round(r['std_gap'], 4)
+                                 if r['std_gap'] is not None else None),
+                                r['max_gap'], r['n_gaps'],
+                                (round(r['p_teo'], 8)
+                                 if r['p_teo'] is not None else None),
+                                (round(r['exp_count'], 4)
+                                 if r['exp_count'] is not None else None),
+                                (round(r['obs_vs_exp'], 4)
+                                 if r['obs_vs_exp'] is not None else None),
+                                VERSION])
+            files.append(p)
+            print(f"   💾 {p}")
+
+        p = os.path.join(out_dir, 'padroes_conjuntos_linhas_colunas.csv')
+        rows = self.joint_ranking(top_n=100000, min_count=1)
+        with open(p, 'w', newline='', encoding='utf-8') as f:
+            w = csv.writer(f)
+            w.writerow(['linhas', 'colunas', 'count', 'freq',
+                        'last_conc', 'current_delay', 'mean_gap',
+                        'std_gap', 'max_gap', 'n_gaps', 'version'])
+            for r in rows:
+                lin = '-'.join(str(x) for x in r['linhas'])
+                col = '-'.join(str(x) for x in r['colunas'])
+                w.writerow([lin, col, r['count'], round(r['freq'], 6),
+                            r['last_conc'], r['current_delay'],
+                            (round(r['mean_gap'], 4)
+                             if r['mean_gap'] is not None else None),
+                            (round(r['std_gap'], 4)
+                             if r['std_gap'] is not None else None),
+                            r['max_gap'], r['n_gaps'], VERSION])
+        files.append(p)
+        print(f"   💾 {p}")
+
+        conditions = [
+            ('L1_4', lambda f: f['linhas'][0] == 4),
+            ('C1_4', lambda f: f['colunas'][0] == 4),
+            ('linha_completa', lambda f: f['linhas_completas'] >= 1),
+            ('coluna_completa', lambda f: f['colunas_completas'] >= 1),
+            ('linha_vazia', lambda f: f['linhas_vazias'] >= 1),
+            ('coluna_vazia', lambda f: f['colunas_vazias'] >= 1),
+        ]
+        p = os.path.join(out_dir, 'condicoes_linhas_colunas.csv')
+        with open(p, 'w', newline='', encoding='utf-8') as f:
+            w = csv.writer(f)
+            w.writerow(['condicao', 'n_hits', 'n_total', 'rate',
+                        'mu_L1', 'mu_L2', 'mu_L3', 'mu_L4', 'mu_L5',
+                        'mu_C1', 'mu_C2', 'mu_C3', 'mu_C4', 'mu_C5',
+                        'version'])
+            for name, fn in conditions:
+                c = self.conditioning(fn, name)
+                if c['n_hits'] == 0:
+                    w.writerow([name, 0, c['n_total'], 0,
+                                None, None, None, None, None,
+                                None, None, None, None, None, VERSION])
+                    continue
+                w.writerow([name, c['n_hits'], c['n_total'],
+                            round(c['rate'], 6),
+                            *[round(x, 4)
+                              for x in c['linhas_mean_per_concurso']],
+                            *[round(x, 4)
+                              for x in c['colunas_mean_per_concurso']],
+                            VERSION])
+        files.append(p)
+        print(f"   💾 {p}")
+
+        return files
+
+
+# ============================================================
+# 6. GERADORES
 # ============================================================
 class RandomRestrictedGenerator:
-    """Amostragem uniforme sobre {jogos que passam no profile}."""
     def __init__(self, seed=None):
         self.rng = random.Random(seed)
+
+    def _ok(self, game, profile):
+        if hasattr(profile, 'passes'):
+            return profile.passes(game)
+        f = _struct_features(game)
+        for key, (lo, hi) in profile.ranges.items():
+            if not (lo <= f[key] <= hi):
+                return False
+        return True
 
     def generate(self, profile, n_games, max_attempts=3000):
         out = []
         for _ in range(n_games):
             for _try in range(max_attempts):
                 g = sorted(self.rng.sample(range(1, 26), 15))
-                if profile.passes(g):
+                if self._ok(g, profile):
                     out.append(g)
                     break
             else:
@@ -1079,10 +1532,6 @@ def generate_random_unrestricted(rng, n_games):
 
 
 class GeneratorAdapter:
-    """
-    Importa opcionalmente v49.5 e chama PortfolioOptimizer.optimize()
-    SEM modificar a classe. Se falhar em qualquer ponto, retorna None.
-    """
     def __init__(self, verbose=True):
         self.verbose = verbose
         self.module = self._try_import()
@@ -1115,8 +1564,7 @@ class GeneratorAdapter:
         except Exception:
             return False
 
-    def generate(self, contests, profile, n_games, seed=None,
-                 n_candidates=10000):
+    def generate(self, contests, profile, n_games, seed=None):
         if not self.available:
             return None
         Opt = getattr(self.module, 'PortfolioOptimizer', None)
@@ -1130,7 +1578,7 @@ class GeneratorAdapter:
             }
             opt = Opt(contests, use_criteria=False, **ranges_map)
             result = opt.optimize(n_games=n_games,
-                                  n_candidates=n_candidates,
+                                  n_candidates=10000,
                                   method='pair_covering', seed=seed)
             if not isinstance(result, list) or len(result) != n_games:
                 return None
@@ -1147,7 +1595,7 @@ class GeneratorAdapter:
 
 
 # ============================================================
-# 7. FINANCEIRO — modo 'historical' NUNCA cai para 'simulated'
+# 7. FINANCEIRO
 # ============================================================
 def _prizes_for(draw_concurso, prize_mode, prizes_hist):
     if prize_mode == 'simulated':
@@ -1170,6 +1618,7 @@ def evaluate_portfolio(portfolio, draws, prize_mode='simulated',
     dist = defaultdict(int)
     draws_with_win = 0
     draws_sem_premio = []
+    n_com_premio = 0
 
     for draw in draws:
         for g in portfolio:
@@ -1184,6 +1633,7 @@ def evaluate_portfolio(portfolio, draws, prize_mode='simulated',
             draws_sem_premio.append(draw['concurso'])
             continue
 
+        n_com_premio += 1
         custo_total += len(portfolio) * custo
         any_win = False
         for g in portfolio:
@@ -1205,7 +1655,10 @@ def evaluate_portfolio(portfolio, draws, prize_mode='simulated',
               f" — excluídos do ROI ({draws_sem_premio[:5]}...)")
 
     return {
+        'n_testados': len(draws),
+        'n_com_premio': n_com_premio,
         'n_bets': len(hits_all),
+        'n_apostas_financeiras': n_com_premio * len(portfolio),
         'mean_hits': float(hits_arr.mean()),
         'max_hits': int(hits_arr.max()),
         'min_hits': int(hits_arr.min()),
@@ -1221,7 +1674,7 @@ def evaluate_portfolio(portfolio, draws, prize_mode='simulated',
 
 
 # ============================================================
-# 8. BACKTEST CLÁSSICO (v2.0 + PATCH 1.4 bilateral)
+# 8. BACKTEST CLÁSSICO
 # ============================================================
 def _bootstrap_ci_diff(a, b, n_boot=2000, seed=42):
     a = np.asarray(a, dtype=float)
@@ -1332,8 +1785,10 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
         dist = defaultdict(int)
         draws_with_win = 0
         draws_sem = []
+        n_com_premio = 0
+
         for r in rows:
-            for g, h in zip(r['games'], r['hits']):
+            for h in r['hits']:
                 all_hits.append(h)
                 dist[h] += 1
             try:
@@ -1342,6 +1797,7 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
             except MissingPrizeError:
                 draws_sem.append(r['concurso'])
                 continue
+            n_com_premio += 1
             custo_total += len(r['games']) * custo
             any_win = False
             for h in r['hits']:
@@ -1357,7 +1813,10 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
         roi = ((premio_total - custo_total) / custo_total * 100
                if custo_total > 0 else 0.0)
         summary[label] = {
-            'n_bets': len(all_hits),
+            'n_testados': len(rows),
+            'n_com_premio': n_com_premio,
+            'n_apostas_total': len(all_hits),
+            'n_apostas_financeiras': n_com_premio * n_games,
             'mean_hits': float(hits_arr.mean()),
             'std_hits': float(hits_arr.std(ddof=0)),
             'max_hits': int(hits_arr.max()),
@@ -1369,20 +1828,23 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
             'hit_distribution': dict(dist),
         }
         print(f"\n{label}:")
-        print(f"   Apostas={len(all_hits)} | "
-              f"μ={hits_arr.mean():.3f} σ={hits_arr.std(ddof=0):.3f} "
-              f"máx={hits_arr.max()}")
-        print(f"   Prêmios R$ {premio_total:,.2f} | "
-              f"Custo R$ {custo_total:,.2f} | ROI {roi:+.2f}%  "
-              f"[{prize_mode}]")
-        print(f"   Concursos com prêmio: {draws_with_win}/{len(rows)}")
+        print(f"   Concursos testados={len(rows)}  "
+              f"com prêmio={n_com_premio}  sem prêmio={len(draws_sem)}")
+        print(f"   Apostas totais={len(all_hits)}  "
+              f"apostas c/ prêmio={n_com_premio * n_games}")
+        print(f"   Média hits={hits_arr.mean():.3f}  "
+              f"σ={hits_arr.std(ddof=0):.3f}  máx={hits_arr.max()}")
+        print(f"   ROI: R$ {premio_total:,.2f} - R$ {custo_total:,.2f} = "
+              f"{roi:+.2f}%  [{prize_mode}]")
         if draws_sem:
-            print(f"   ⚠️  {len(draws_sem)} concursos sem prêmio histórico")
+            print(f"   ⚠️  {len(draws_sem)} concursos sem prêmio histórico "
+                  f"— EXCLUÍDOS do ROI")
 
     print(f"\n{'='*100}")
-    print("🔬 COMPARAÇÕES PAREADAS POR CONCURSO (bilateral)")
+    print("🔬 COMPARAÇÕES PAREADAS POR CONCURSO (bilateral + Holm)")
     print(f"{'='*100}")
 
+    pair_results = []
     def paired(label_a, label_b, display):
         ra = arms.get(label_a, [])
         rb = arms.get(label_b, [])
@@ -1400,34 +1862,42 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
         ties = int(np.sum(diffs == 0))
         t, p = ttest_rel(va, vb, alternative='two-sided')
         lo, hi = _bootstrap_ci_diff(va, vb, seed=seed)
-        sig = "🔍" if p < 0.05 else "  "
-        winner = ("A>B" if np.mean(diffs) > 0 else
-                  "B>A" if np.mean(diffs) < 0 else "=")
-        print(f"   {display}:  n={len(common)}  {winner}  "
-              f"diff={np.mean(diffs):+.4f}  "
-              f"IC95=[{lo:+.4f}, {hi:+.4f}]  t={t:+.2f}  p={p:.4f} {sig}")
-        print(f"      V={wins}  E={ties}  D={losses}")
-        return {'n': len(common),
-                'mean_diff': float(np.mean(diffs)),
-                'wins': wins, 'ties': ties, 'losses': losses,
-                'p_value': float(p), 'ci': (lo, hi),
-                'test': 'two-sided'}
+        result = {
+            'label': display, 'n': len(common),
+            'mean_diff': float(np.mean(diffs)),
+            'wins': wins, 'ties': ties, 'losses': losses,
+            'p_value': float(p), 'ci': (lo, hi),
+            'test': 'two-sided',
+        }
+        pair_results.append(result)
+        return result
 
-    pairs_out = {}
     if real_available:
-        pairs_out['gen>restr'] = paired(
-            'generator_real', 'random_restricted',
-            'gerador_real > aleat_restrito')
-        pairs_out['gen>irrest'] = paired(
-            'generator_real', 'random_unrestricted',
-            'gerador_real > aleat_irrestrito')
-    pairs_out['restr>irrest'] = paired(
-        'random_restricted', 'random_unrestricted',
-        'restrito > irrestrito')
+        paired('generator_real', 'random_restricted',
+               'gerador_real > aleat_restrito')
+        paired('generator_real', 'random_unrestricted',
+               'gerador_real > aleat_irrestrito')
+    paired('random_restricted', 'random_unrestricted',
+           'restrito > irrestrito')
+
+    if pair_results:
+        raw_ps = [r['p_value'] for r in pair_results]
+        adjusted = holm_correction(raw_ps)
+        for r, p_adj in zip(pair_results, adjusted):
+            r['p_holm'] = float(p_adj)
+            sig = "🔍" if p_adj < 0.05 else "  "
+            winner = ("A>B" if r['mean_diff'] > 0 else
+                      "B>A" if r['mean_diff'] < 0 else "=")
+            print(f"   {r['label']}:  n={r['n']}  {winner}  "
+                  f"diff={r['mean_diff']:+.4f}  "
+                  f"IC95=[{r['ci'][0]:+.4f}, {r['ci'][1]:+.4f}]  "
+                  f"p={r['p_value']:.4f}  p_Holm={p_adj:.4f} {sig}")
+            print(f"      V={r['wins']}  E={r['ties']}  D={r['losses']}")
 
     print("\n⚠️  n≤30 é DIAGNÓSTICO, não validação estatística.")
     print("   Para conclusão robusta, repita em várias janelas walk-forward.")
 
+    pairs_out = {r['label']: r for r in pair_results}
     return {'arms': arms, 'summary': summary, 'pairs': pairs_out,
             'config': {'n_test': n_test, 'n_games': n_games,
                        'seed': seed, 'window_profile': window_profile,
@@ -1436,7 +1906,7 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
 
 
 # ============================================================
-# 8b. BACKTEST ADAPTATIVO (novo v3.0)
+# 8b. BACKTEST ADAPTATIVO (same pool + harmonizado + Holm)
 # ============================================================
 def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                            prize_mode, prizes_hist):
@@ -1456,7 +1926,6 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
         train = contests[:t]
         test = contests[t]
 
-        # Recalcula o perfil no slice de treino (walk-forward estanque)
         try:
             local_profile = AdaptiveStructuralProfile(
                 train, fixas=profile.fixas,
@@ -1472,11 +1941,13 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                   f"profile falhou ({e})")
             continue
 
-        # A) real + filtro + reranking
+        # PATCH A.5: UMA pool por concurso; A e B consomem dela
         if real_ok:
-            cand = adapter.generate(train, local_profile, 30,
+            pool_size = max(30, n_games * 4)
+            cand = adapter.generate(train, local_profile, pool_size,
                                     seed=seed * 997 + i)
-            if cand:
+            if cand and len(cand) >= n_games:
+                # A) scored: filtra + reranking por distância
                 valid = [g for g in cand if local_profile.passes(g)]
                 if len(valid) >= n_games:
                     local_scorer = AdaptiveGameScorer(local_profile)
@@ -1488,20 +1959,17 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                         'hits': [len(set(g) & set(test['dezenas']))
                                  for g in top],
                     })
-
-            # B) real sem reranking (mesmas faixas, sem filtro extra)
-            cand2 = adapter.generate(train, local_profile, n_games,
-                                     seed=seed * 997 + i + 1)
-            if cand2:
+                # B) unscored: MESMA pool, amostra aleatória sem filtro
+                rng_local = random.Random(seed * 997 + i + 1)
+                pick = rng_local.sample(cand, n_games)
                 arms['real_unscored'].append({
                     'concurso': test['concurso'],
                     'dezenas_sorteadas': test['dezenas'],
-                    'games': cand2,
+                    'games': pick,
                     'hits': [len(set(g) & set(test['dezenas']))
-                             for g in cand2],
+                             for g in pick],
                 })
 
-        # C) restrito
         try:
             restricted = RandomRestrictedGenerator(
                 seed=seed * 13 + i).generate(local_profile, n_games)
@@ -1515,7 +1983,6 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
         except RuntimeError:
             pass
 
-        # D) irrestrito
         unres = generate_random_unrestricted(rng, n_games)
         arms['unrestricted'].append({
             'concurso': test['concurso'],
@@ -1544,6 +2011,7 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
         premio = 0.0
         custo = 0.0
         draws_sem = []
+        n_com_premio = 0
         for r in rows:
             hits.extend(r['hits'])
             try:
@@ -1552,13 +2020,17 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
             except MissingPrizeError:
                 draws_sem.append(r['concurso'])
                 continue
+            n_com_premio += 1
             custo += len(r['games']) * custo_unit
             for h in r['hits']:
                 if h >= 11:
                     premio += prizes.get(h, 0.0)
         arr = np.array(hits)
         summary[label] = {
+            'n_testados': len(rows),
+            'n_com_premio': n_com_premio,
             'n_bets': len(hits),
+            'n_apostas_financeiras': n_com_premio * n_games,
             'mean_hits': float(arr.mean()),
             'max_hits': int(arr.max()),
             'premio_total': premio,
@@ -1566,13 +2038,16 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
             'roi': (premio - custo) / custo * 100 if custo else 0.0,
             'draws_without_prize': draws_sem,
         }
-        print(f"\n{label}:  apostas={len(hits)}  "
-              f"μ={arr.mean():.3f}  máx={arr.max()}")
-        print(f"   prêmios=R$ {premio:,.2f}  custo=R$ {custo:,.2f}  "
-              f"ROI={summary[label]['roi']:+.2f}%  [{prize_mode}]")
+        print(f"\n{label}:  testados={len(rows)}  com prêmio={n_com_premio}")
+        print(f"   Apostas totais={len(hits)}  "
+              f"apostas c/ prêmio={n_com_premio * n_games}")
+        print(f"   Média hits={arr.mean():.3f}  máx={arr.max()}")
+        print(f"   ROI: R$ {premio:,.2f} - R$ {custo:,.2f} = "
+              f"{summary[label]['roi']:+.2f}%  [{prize_mode}]")
         if draws_sem:
             print(f"   ⚠️  {len(draws_sem)} concursos sem prêmio histórico")
 
+    pair_results = []
     def _paired(a, b, label):
         by_c = lambda rows: {r['concurso']: np.mean(r['hits']) for r in rows}
         ca, cb = by_c(arms[a]), by_c(arms[b])
@@ -1582,25 +2057,37 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
             return None
         va = np.array([ca[c] for c in common])
         vb = np.array([cb[c] for c in common])
+        diffs = va - vb
         t, p = ttest_rel(va, vb, alternative='two-sided')
         lo, hi = _bootstrap_ci_diff(va, vb, seed=seed)
-        d = np.mean(va - vb)
-        print(f"   {label}:  n={len(common)}  diff={d:+.4f}  "
-              f"IC95=[{lo:+.4f},{hi:+.4f}]  p={p:.4f}")
-        return {'n': len(common), 'mean_diff': float(d),
-                'p_value': float(p), 'ci': (lo, hi)}
+        r = {'label': label, 'n': len(common),
+             'mean_diff': float(np.mean(diffs)),
+             'wins': int(np.sum(diffs > 0)),
+             'losses': int(np.sum(diffs < 0)),
+             'ties': int(np.sum(diffs == 0)),
+             'p_value': float(p), 'ci': (lo, hi)}
+        pair_results.append(r)
+        return r
 
-    print(f"\n🔬 COMPARAÇÕES PAREADAS (bilateral)")
-    pairs = {}
+    print(f"\n🔬 COMPARAÇÕES PAREADAS (bilateral + Holm)")
     if arms['real_scored']:
-        pairs['A>B'] = _paired('real_scored', 'real_unscored',
-                               'A(scored) vs B(unscored)')
-        pairs['A>C'] = _paired('real_scored', 'restricted',
-                               'A(scored) vs C(restrito)')
-        pairs['A>D'] = _paired('real_scored', 'unrestricted',
-                               'A(scored) vs D(irrestrito)')
+        _paired('real_scored', 'real_unscored', 'A(scored) vs B(unscored)')
+        _paired('real_scored', 'restricted', 'A(scored) vs C(restrito)')
+        _paired('real_scored', 'unrestricted', 'A(scored) vs D(irrestrito)')
 
-    return {'arms': arms, 'summary': summary, 'pairs': pairs,
+    if pair_results:
+        raw_ps = [r['p_value'] for r in pair_results]
+        adjusted = holm_correction(raw_ps)
+        for r, p_adj in zip(pair_results, adjusted):
+            r['p_holm'] = float(p_adj)
+            sig = "🔍" if p_adj < 0.05 else "  "
+            print(f"   {r['label']}:  n={r['n']}  diff={r['mean_diff']:+.4f}  "
+                  f"IC95=[{r['ci'][0]:+.4f},{r['ci'][1]:+.4f}]  "
+                  f"p={r['p_value']:.4f}  p_Holm={p_adj:.4f} {sig}")
+            print(f"      V={r['wins']} E={r['ties']} D={r['losses']}")
+
+    pairs_out = {r['label']: r for r in pair_results}
+    return {'arms': arms, 'summary': summary, 'pairs': pairs_out,
             'profile': profile.describe(),
             'config': {'n_test': n_test, 'n_games': n_games,
                        'seed': seed, 'prize_mode': prize_mode}}
@@ -1652,7 +2139,10 @@ def evaluate_user_games(contests, games, n_test=20,
     agg = evaluate_portfolio(games, test, prize_mode=prize_mode,
                              prizes_hist=prizes_hist)
     print(f"\n📊 AGREGADO [{prize_mode}]")
-    print(f"   Apostas={agg['n_bets']} | Custo R$ {agg['custo_total']:.2f}")
+    print(f"   Testados={agg['n_testados']}  com prêmio={agg['n_com_premio']}")
+    print(f"   Apostas totais={agg['n_bets']}  "
+          f"apostas c/ prêmio={agg['n_apostas_financeiras']}")
+    print(f"   Custo R$ {agg['custo_total']:.2f}")
     print(f"   Acertos: μ={agg['mean_hits']:.3f} máx={agg['max_hits']} "
           f"mín={agg['min_hits']}")
     print(f"   Prêmios R$ {agg['premio_total']:.2f} | "
@@ -1707,7 +2197,7 @@ def input_games():
 
 
 # ============================================================
-# 10. RELATÓRIOS
+# 10. EXPORTS CSV
 # ============================================================
 def export_delay_csv(contests, ks=(3, 4, 5, 6), method='z_score',
                      top_n=200, min_count=2, out_dir=None):
@@ -1756,7 +2246,7 @@ def export_structural_csv(contests, out_dir=None):
         w = csv.writer(f)
         w.writerow(['concurso', 'data', 'pares', 'impares', 'primos',
                     'moldura', 'centro', 'fibo', 'soma', 'amplitude',
-                    'G1', 'G2', 'G3', 'G4', 'G5', 'version'])
+                    'L1', 'L2', 'L3', 'L4', 'L5', 'version'])
         for c in contests:
             feat = _struct_features(c['dezenas'])
             w.writerow([c['concurso'], c['data'],
@@ -1788,7 +2278,11 @@ def export_backtest_csv(bt, out_dir=None):
     return path
 
 
-def export_full_report_txt(contests, delays_all, bt_result=None, out_path=None):
+# ============================================================
+# 11. RELATÓRIOS TXT/HTML
+# ============================================================
+def export_full_report_txt(contests, delays_all, bt_result=None,
+                           line_col_analyzer=None, out_path=None):
     out_path = out_path or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "lab_report.txt")
 
@@ -1860,9 +2354,36 @@ def export_full_report_txt(contests, delays_all, bt_result=None, out_path=None):
           f"desde_última={d['concursos_desde_ultima_completa']}  "
           f"faltam={d['missing']}")
 
+    if line_col_analyzer is not None:
+        w("\n" + "=" * 100)
+        w("4. LINHAS E COLUNAS (5×5)")
+        w("=" * 100)
+        lc = line_col_analyzer
+        w(f"\nTotal de concursos: {len(lc.feats)}")
+        for i, key in enumerate(('L1', 'L2', 'L3', 'L4', 'L5')):
+            vals = [f['linhas'][i] for f in lc.feats]
+            w(f"{key}: μ={np.mean(vals):.2f} σ={np.std(vals):.2f} "
+              f"máx={max(vals)} vazias={sum(1 for v in vals if v==0)} "
+              f"completas={sum(1 for v in vals if v==5)}")
+        for i, key in enumerate(('C1', 'C2', 'C3', 'C4', 'C5')):
+            vals = [f['colunas'][i] for f in lc.feats]
+            w(f"{key}: μ={np.mean(vals):.2f} σ={np.std(vals):.2f} "
+              f"máx={max(vals)} vazias={sum(1 for v in vals if v==0)} "
+              f"completas={sum(1 for v in vals if v==5)}")
+        w("\nTop padrões de linhas mais atrasados:")
+        for r in lc.ranking('linhas', method='delay', min_count=2)[:5]:
+            pat = '-'.join(str(x) for x in r['pattern'])
+            w(f"  {pat}  N={r['count']} atraso={r['current_delay']} "
+              f"P_teo={r['p_teo']*100:.2f}%")
+        w("\nTop padrões de colunas mais atrasados:")
+        for r in lc.ranking('colunas', method='delay', min_count=2)[:5]:
+            pat = '-'.join(str(x) for x in r['pattern'])
+            w(f"  {pat}  N={r['count']} atraso={r['current_delay']} "
+              f"P_teo={r['p_teo']*100:.2f}%")
+
     if bt_result is not None:
         w("\n" + "=" * 100)
-        w("4. BACKTEST WALK-FORWARD")
+        w("5. BACKTEST WALK-FORWARD")
         w("=" * 100)
         w(f"config: {bt_result['config']}")
         for label, s in bt_result['summary'].items():
@@ -1870,8 +2391,11 @@ def export_full_report_txt(contests, delays_all, bt_result=None, out_path=None):
                 w(f"\n{label}: NÃO EXECUTADO")
                 continue
             w(f"\n{label}:")
-            w(f"  apostas={s['n_bets']}  μ={s['mean_hits']:.3f}  "
-              f"σ={s['std_hits']:.3f}  máx={s['max_hits']}")
+            w(f"  testados={s['n_testados']}  com prêmio={s['n_com_premio']}")
+            w(f"  apostas totais={s['n_apostas_total']}  "
+              f"apostas c/ prêmio={s['n_apostas_financeiras']}")
+            w(f"  μ={s['mean_hits']:.3f}  σ={s['std_hits']:.3f}  "
+              f"máx={s['max_hits']}")
             w(f"  prêmios=R$ {s['premio_total']:.2f}  "
               f"custo=R$ {s['custo_total']:.2f}  ROI={s['roi']:+.2f}%")
             w(f"  distribuição≥11: " + "  ".join(
@@ -1885,18 +2409,21 @@ def export_full_report_txt(contests, delays_all, bt_result=None, out_path=None):
                 w(f"\n{pair_name}: pares insuficientes")
             else:
                 w(f"\n{pair_name}: diff={pr['mean_diff']:+.4f}  "
-                  f"IC95={pr['ci']}  p(bilateral)={pr['p_value']:.4f}  "
+                  f"IC95={pr['ci']}  p={pr['p_value']:.4f}  "
+                  f"p_Holm={pr.get('p_holm', float('nan')):.4f}  "
                   f"V={pr['wins']} E={pr['ties']} D={pr['losses']}")
 
     w("\n" + "=" * 100)
-    w("5. NOTA METODOLÓGICA")
+    w("6. NOTA METODOLÓGICA")
     w("=" * 100)
-    w("Atraso NÃO é previsão. P(k-comb) = C(25-k,15-k)/C(25,15).")
+    w("Atraso NÃO é previsão. P(k-comb) e P(posição) são referências.")
     w("Atraso atual é intervalo EM ANDAMENTO — não entra em μ/σ.")
-    w("Backtest de n≤30 é DIAGNÓSTICO, não prova estatística.")
+    w("Ciclos usam CONCURSOS REAIS, não índice da lista.")
     w("ROI 'simulated' usa tabela fixa — NÃO é rentabilidade histórica.")
-    w("Para ROI real, fornecer premios_lotofacil.csv completo.")
-    w("Comparações usam teste bilateral + IC95 bootstrap.")
+    w("ROI 'historical' exige premios_lotofacil.csv; concursos sem prêmio")
+    w("  são EXCLUÍDOS do ROI (contados à parte).")
+    w("Comparações usam teste bilateral + IC95 bootstrap + Holm.")
+    w("n≤30 é DIAGNÓSTICO, não prova estatística.")
 
     with open(out_path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
@@ -1904,7 +2431,8 @@ def export_full_report_txt(contests, delays_all, bt_result=None, out_path=None):
     return out_path
 
 
-def export_html_report(contests, delays_all, bt_result=None, out_path=None):
+def export_html_report(contests, delays_all, bt_result=None,
+                       line_col_analyzer=None, out_path=None):
     out_path = out_path or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "lab_report.html")
 
@@ -1946,8 +2474,8 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
                  f"({contests[0]['concurso']}..{contests[-1]['concurso']})</p>")
     parts.append(
         '<div class="warn">⚠️ Atraso NÃO é previsão. '
-        'P<sub>k</sub> = C(25-k,15-k)/C(25,15) constante em sorteio justo. '
-        'Atraso atual é intervalo <em>em andamento</em> e não entra em μ/σ.</div>')
+        'P<sub>k</sub> = C(25-k,15-k)/C(25,15) e P(posição) = ∏C(5,rᵢ)/C(25,15) '
+        'são referências. Atraso atual é intervalo <em>em andamento</em>.</div>')
 
     v = validate_contests(contests)
     if v['blocking']:
@@ -1955,8 +2483,6 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
             f'<div class="warn"><strong>{len(v["blocking"])} erros bloqueantes</strong>'
             f'<ul>' + ''.join(f'<li>{e}</li>' for e in v['blocking'][:10])
             + '</ul></div>')
-    elif not v['warnings']:
-        parts.append('<div class="ok">✓ Integridade do histórico: OK</div>')
 
     if delays_all:
         parts.append("<h2>Ranking de Atraso</h2>")
@@ -1969,8 +2495,7 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
             parts.append("<table><thead><tr>"
                          "<th>#</th><th>Combinação</th><th>Últ.Conc</th>"
                          "<th>Atraso*</th><th>μ(gap)</th><th>σ</th><th>Máx</th>"
-                         "<th>N</th><th>z</th><th>%ileN</th><th>%ileEmp</th>"
-                         "<th>nGaps</th></tr></thead><tbody>")
+                         "<th>N</th><th>z</th><th>%ileEmp</th></tr></thead><tbody>")
             for r in by_k[k][:30]:
                 parts.append(
                     f"<tr><td>{r['rank']}</td>"
@@ -1982,19 +2507,45 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
                     f"<td class='num'>{r['max_gap']}</td>"
                     f"<td class='num'>{r['count']}</td>"
                     f"<td class='num'>{fmt(r['z_score'])}</td>"
-                    f"<td class='num'>{fmt(r['percentile_normal'],0)}</td>"
                     f"<td class='num'>{fmt(r['empirical_percentile'],0)}</td>"
-                    f"<td class='num'>{r['n_gaps_used']}</td></tr>")
+                    f"</tr>")
             parts.append("</tbody></table>")
-        parts.append('<p class="small">* atraso atual (intervalo em andamento).</p>')
+
+    if line_col_analyzer is not None:
+        parts.append("<h2>Linhas e Colunas (5×5)</h2>")
+        lc = line_col_analyzer
+        parts.append("<h3>Distribuição</h3>")
+        parts.append("<table><thead><tr>"
+                     "<th>Grupo</th><th>μ</th><th>σ</th><th>Máx</th>"
+                     "<th>Vazias</th><th>Completas</th></tr></thead><tbody>")
+        for i, key in enumerate(('L1', 'L2', 'L3', 'L4', 'L5')):
+            vals = [f['linhas'][i] for f in lc.feats]
+            parts.append(
+                f"<tr><td>{key}</td>"
+                f"<td class='num'>{np.mean(vals):.2f}</td>"
+                f"<td class='num'>{np.std(vals):.2f}</td>"
+                f"<td class='num'>{max(vals)}</td>"
+                f"<td class='num'>{sum(1 for v in vals if v==0)}</td>"
+                f"<td class='num'>{sum(1 for v in vals if v==5)}</td></tr>")
+        for i, key in enumerate(('C1', 'C2', 'C3', 'C4', 'C5')):
+            vals = [f['colunas'][i] for f in lc.feats]
+            parts.append(
+                f"<tr><td>{key}</td>"
+                f"<td class='num'>{np.mean(vals):.2f}</td>"
+                f"<td class='num'>{np.std(vals):.2f}</td>"
+                f"<td class='num'>{max(vals)}</td>"
+                f"<td class='num'>{sum(1 for v in vals if v==0)}</td>"
+                f"<td class='num'>{sum(1 for v in vals if v==5)}</td></tr>")
+        parts.append("</tbody></table>")
 
     if bt_result is not None:
         parts.append("<h2>Backtest Walk-Forward</h2>")
         parts.append(f'<p class="small">config: {bt_result["config"]}</p>')
         parts.append("<table><thead><tr>"
-                     "<th>Estratégia</th><th>Apostas</th><th>μ hits</th>"
-                     "<th>σ</th><th>Máx</th><th>Prêmios (R$)</th>"
-                     "<th>Custo (R$)</th><th>ROI</th></tr></thead><tbody>")
+                     "<th>Estratégia</th><th>Testados</th><th>c/ prêmio</th>"
+                     "<th>Apostas tot.</th><th>Apostas fin.</th>"
+                     "<th>μ hits</th><th>Máx</th><th>ROI</th>"
+                     "</tr></thead><tbody>")
         for label, s in bt_result['summary'].items():
             if s is None:
                 parts.append(f"<tr><td>{label}</td><td colspan='7' "
@@ -2003,25 +2554,25 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
                 continue
             parts.append(
                 f"<tr><td>{label}</td>"
-                f"<td class='num'>{s['n_bets']}</td>"
+                f"<td class='num'>{s['n_testados']}</td>"
+                f"<td class='num'>{s['n_com_premio']}</td>"
+                f"<td class='num'>{s['n_apostas_total']}</td>"
+                f"<td class='num'>{s['n_apostas_financeiras']}</td>"
                 f"<td class='num'>{fmt(s['mean_hits'],3)}</td>"
-                f"<td class='num'>{fmt(s['std_hits'],3)}</td>"
                 f"<td class='num'>{s['max_hits']}</td>"
-                f"<td class='num'>{s['premio_total']:,.2f}</td>"
-                f"<td class='num'>{s['custo_total']:,.2f}</td>"
                 f"<td class='num'>{s['roi']:+.2f}%</td></tr>")
         parts.append("</tbody></table>")
 
         pairs = bt_result.get('pairs', {})
         if pairs:
-            parts.append("<h3>Comparações pareadas (bilateral)</h3>")
+            parts.append("<h3>Comparações pareadas (bilateral + Holm)</h3>")
             parts.append("<table><thead><tr>"
                          "<th>Par</th><th>n</th><th>diff</th>"
-                         "<th>IC95</th><th>p</th><th>V/E/D</th>"
-                         "</tr></thead><tbody>")
+                         "<th>IC95</th><th>p</th><th>p_Holm</th>"
+                         "<th>V/E/D</th></tr></thead><tbody>")
             for name, pr in pairs.items():
                 if pr is None:
-                    parts.append(f"<tr><td>{name}</td><td colspan='5'>"
+                    parts.append(f"<tr><td>{name}</td><td colspan='6'>"
                                  f"amostra insuficiente</td></tr>")
                     continue
                 ci = pr['ci']
@@ -2033,6 +2584,7 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
                     f"<td class='num'>{pr['mean_diff']:+.4f}</td>"
                     f"<td class='num'>{ci_str}</td>"
                     f"<td class='num'>{pr['p_value']:.4f}</td>"
+                    f"<td class='num'>{pr.get('p_holm', float('nan')):.4f}</td>"
                     f"<td class='num'>{pr['wins']}/{pr['ties']}/{pr['losses']}</td>"
                     f"</tr>")
             parts.append("</tbody></table>")
@@ -2046,8 +2598,56 @@ def export_html_report(contests, delays_all, bt_result=None, out_path=None):
 
 
 # ============================================================
-# 11. MENU
+# 12. HELPERS DE MENU
 # ============================================================
+def _validate_adaptive_inputs(fixas, semifixas, excluidas,
+                              min_semifixas, max_semifixas):
+    """
+    PATCH A.3: valida sem corrigir silenciosamente.
+    Retorna (errors, warnings).
+    """
+    errors = []
+    warnings = []
+    fixas = list(fixas)
+    semifixas = list(semifixas)
+    excluidas = list(excluidas)
+
+    all_dz = fixas + semifixas + excluidas
+    if any(not (1 <= x <= 25) for x in all_dz):
+        errors.append("dezenas fora de 1..25")
+    if len(set(fixas)) != len(fixas):
+        errors.append(f"fixas com duplicatas: {fixas}")
+    if len(set(semifixas)) != len(semifixas):
+        errors.append(f"semifixas com duplicatas: {semifixas}")
+    if len(set(excluidas)) != len(excluidas):
+        errors.append(f"excluídas com duplicatas: {excluidas}")
+
+    fs, ss, es = set(fixas), set(semifixas), set(excluidas)
+    if fs & ss:
+        errors.append(f"fixa∩semifixa: {sorted(fs & ss)}")
+    if fs & es:
+        errors.append(f"fixa∩excluída: {sorted(fs & es)}")
+    if ss & es:
+        errors.append(f"semifixa∩excluída: {sorted(ss & es)}")
+
+    if len(fixas) > 15:
+        errors.append(f"{len(fixas)} fixas > 15")
+    if min_semifixas < 0:
+        errors.append(f"min_semifixas={min_semifixas} < 0")
+    if max_semifixas is not None and max_semifixas < min_semifixas:
+        errors.append(f"max_semifixas={max_semifixas} < "
+                      f"min_semifixas={min_semifixas}")
+    if max_semifixas is not None and max_semifixas > len(semifixas):
+        warnings.append(
+            f"max_semifixas={max_semifixas} > {len(semifixas)} semifixas")
+    if len(fixas) + len(semifixas) > 15 and min_semifixas == 0:
+        warnings.append(
+            f"fixas+semifixas = {len(fixas)+len(semifixas)} > 15. "
+            f"OK se min_semifixas permite.")
+
+    return errors, warnings
+
+
 def _ask_adaptive_profile(contests):
     print("\n🧭 PERFIL ESTRUTURAL ADAPTATIVO")
     fx = input("   Fixas (ENTER = nenhuma): ").strip()
@@ -2068,7 +2668,7 @@ def _ask_adaptive_profile(contests):
 
     print("\n   Modo de janelas:")
     print("     [1] recent (últimos 100)")
-    print("     [2] weighted (30/100/300 com pesos 0.5/0.3/0.2)")
+    print("     [2] weighted (blocos NÃO sobrepostos 30/100/300)")
     print("     [3] full (todo o histórico)")
     print("     [4] manual (você define as faixas)")
     m = input("   Escolha [2]: ").strip() or "2"
@@ -2090,41 +2690,66 @@ def _ask_adaptive_profile(contests):
                 except Exception:
                     print(f"   ⚠️  {label}: inválido, ignorado")
 
+    errors, warns = _validate_adaptive_inputs(
+        fixas, semifixas, excluidas, mn, mx)
+    if warns:
+        print("\n   ⚠️  Avisos:")
+        for w in warns:
+            print(f"      - {w}")
+    if errors:
+        print("\n   ❌ Configuração inválida — ABORTANDO:")
+        for e in errors:
+            print(f"      - {e}")
+        return None
+
     return AdaptiveStructuralProfile(
         contests, fixas=fixas, semifixas=semifixas,
         min_semifixas=mn, max_semifixas=mx, excluidas=excluidas,
         ranges=ranges, window_mode=window_mode)
 
 
+# ============================================================
+# 13. RELATÓRIO COMPLETO
+# ============================================================
 def _full_report(contests, prizes_hist):
     prize_mode = 'historical' if prizes_hist else 'simulated'
     print(f"\n📑 RELATÓRIO COMPLETO  (prize_mode={prize_mode})")
 
-    print("\n⏳ [1/4] Ranking de atraso (k=3..6)...")
+    print("\n⏳ [1/6] Ranking de atraso (k=3..6)...")
     delays = combinatorial_analysis(contests, ks=(3, 4, 5, 6),
                                     method='z_score', top_n=15, min_count=2)
 
-    print("\n⏳ [2/4] Análise estrutural...")
+    print("\n⏳ [2/6] Análise estrutural...")
     StructuralAnalyzer(contests).print_report(window=20)
 
-    print("\n⏳ [3/4] Ciclos e grupos...")
+    print("\n⏳ [3/6] Ciclos e grupos...")
     CycleAnalyzer(contests).print_report()
 
-    print("\n⏳ [4/4] Backtest walk-forward...")
+    print("\n⏳ [4/6] Linhas e colunas (5×5)...")
+    lc = LineColumnAnalyzer(contests)
+    lc.print_full_report(top_n=10)
+
+    print("\n⏳ [5/6] Backtest walk-forward...")
     bt = walk_forward_backtest(contests, n_test=20, n_games=5,
                                use_real_generator=True, seed=42,
                                prize_mode=prize_mode,
                                prizes_hist=prizes_hist)
 
-    print("\n💾 Exportando relatórios...")
-    export_full_report_txt(contests, delays, bt_result=bt)
-    export_html_report(contests, delays, bt_result=bt)
+    print("\n⏳ [6/6] Exportando relatórios...")
+    export_full_report_txt(contests, delays, bt_result=bt,
+                           line_col_analyzer=lc)
+    export_html_report(contests, delays, bt_result=bt,
+                       line_col_analyzer=lc)
     export_delay_csv(contests)
     export_structural_csv(contests)
+    lc.export_csvs()
     if bt is not None:
         export_backtest_csv(bt)
 
 
+# ============================================================
+# 14. MENU
+# ============================================================
 def main():
     print("=" * 100)
     print(f"🔬 LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v{VERSION}")
@@ -2180,9 +2805,10 @@ def main():
         print("[6]  Avaliar jogos do usuário")
         print("[7]  Relatório completo (com export)")
         print("[8]  Exportar CSVs")
-        print("[9]  Perfil estrutural adaptativo + backtest (v3.0)")
+        print("[9]  Perfil estrutural adaptativo + backtest")
         print("[10] Analisar fixas vs estrutura histórica")
         print("[11] Analisar padrões pequenos")
+        print("[12] Linhas e colunas (volante 5×5)")
         print("[0]  Sair")
         op = input("Escolha: ").strip()
 
@@ -2270,6 +2896,8 @@ def main():
                 print("❌ Backtest adaptativo desabilitado.")
                 continue
             prof = _ask_adaptive_profile(contests)
+            if prof is None:
+                continue
             try:
                 n_test = int(input("\n   Concursos a testar [20]: ").strip()
                              or "20")
@@ -2297,6 +2925,19 @@ def main():
 
         elif op == '11':
             StructuralPatternAnalyzer(contests).print_report()
+
+        elif op == '12':
+            print("\n🔲 LINHAS E COLUNAS (volante 5×5)")
+            lc = LineColumnAnalyzer(contests)
+            try:
+                top_n = int(input("   Top N [10]: ").strip() or "10")
+            except Exception:
+                top_n = 10
+            lc.print_full_report(top_n=top_n)
+            save = (input("\n   Exportar CSVs? (s/n) [n]: ")
+                    .strip().lower() == 's')
+            if save:
+                lc.export_csvs()
 
         elif op == '0':
             print("\nAté logo.")
