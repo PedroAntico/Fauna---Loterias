@@ -2,24 +2,16 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.1.0
+LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.2.0
 
-EVOLUÇÃO v3.0.0 → v3.1.0:
-  ✅ PATCH A.1  weighted usa BLOCOS NÃO SOBREPOSTOS com variância/quantis
-                 corretos por bloco (não média de quantis)
-  ✅ PATCH A.2  CycleAnalyzer usa CONCURSO REAL (não índice)
-  ✅ PATCH A.3  Validação NÃO-SILENCIOSA de fixas/semifixas/excluídas
-                 (fixa∩excluída, min>max, duplicatas → ABORTA)
-  ✅ PATCH A.4  Amostra financeira harmonizada: n_testados, n_com_premio,
-                 n_apostas_financeiras, ROI sobre amostra correta
-  ✅ PATCH A.4  holm_correction para múltiplas comparações
-  ✅ PATCH A.5  Mesma pool para scored vs unscored no backtest adaptativo
-  ✅ PATCH A.6  Amostra vazia em adjacent_distances retorna None
-  ✅ NOVO       LineColumnAnalyzer completo (volante 5×5, 5 linhas × 5 cols)
-                 - padrões posicionais, ordenados, conjuntos, condições
-                 - P(posição) = ∏ C(5, rᵢ) / C(25, 15)
-                 - exports CSV
-  ✅ NOVO       Menu 12 integrado + relatório completo inclui 5×5
+EVOLUÇÃO v3.1.0 → v3.2.0  (LineColumnAnalyzer v2):
+  ✅ A. min_count=3 nos rankings (raros < 3 ocorrências omitidos)
+  ✅ A. Categorização explícita: frequente / intermediario / raro
+  ✅ B. μ(gap) SEMPRE só sobre gaps CONCLUÍDOS (atraso atual é censurado)
+  ✅ C. P_teo para padrões ORDENADOS via permutações distintas
+  ✅ D. Labels honestos: "MAIOR ATRASO ATUAL" (⚠️ NÃO preditivo)
+  ✅ E. Joint: min_count=3 + P_teo_joint via DP de matrizes 5×5
+         + obs_vs_exp + percentil empírico + opção sort_by
 
 AVISO MATEMÁTICO:
   Atraso NÃO é previsão. P(k-comb) e P(posição) são referências
@@ -35,9 +27,9 @@ import random
 import warnings
 import importlib
 import inspect
-from collections import defaultdict
+from collections import defaultdict, Counter
 from itertools import combinations
-from math import comb
+from math import comb, factorial
 from datetime import datetime
 
 import numpy as np
@@ -48,14 +40,13 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 # ============================================================
 # CONSTANTES
 # ============================================================
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 
 PRIMES = {2, 3, 5, 7, 11, 13, 17, 19, 23}
 MOLDURA = {1, 2, 3, 4, 5, 6, 10, 11, 15, 16, 20, 21, 22, 23, 24, 25}
 CENTRO = {7, 8, 9, 12, 13, 14, 17, 18, 19}
 FIBONACCI = {1, 2, 3, 5, 8, 13, 21}
 
-# Volante 5×5 — linhas horizontais
 LINHAS = {
     'L1': {1, 2, 3, 4, 5},
     'L2': {6, 7, 8, 9, 10},
@@ -63,7 +54,6 @@ LINHAS = {
     'L4': {16, 17, 18, 19, 20},
     'L5': {21, 22, 23, 24, 25},
 }
-# Volante 5×5 — colunas verticais
 COLUNAS = {
     'C1': {1, 6, 11, 16, 21},
     'C2': {2, 7, 12, 17, 22},
@@ -80,6 +70,7 @@ CSV_RESULTS = 'resultados_lotofacil.csv'
 CSV_PRIZES  = 'premios_lotofacil.csv'
 
 _ANALYZER_CACHE = {}
+_JOINT_COUNT_CACHE = {}
 
 
 class MissingPrizeError(Exception):
@@ -250,7 +241,6 @@ def load_historical_prizes(csv_file=CSV_PRIZES, verbose=True):
 
 
 def holm_correction(p_values):
-    """Holm-Bonferroni. Retorna np.array com p ajustados."""
     p = np.asarray(p_values, dtype=float)
     n = len(p)
     if n == 0:
@@ -266,7 +256,7 @@ def holm_correction(p_values):
 
 
 # ============================================================
-# 1. ATRASO DE k-COMBINAÇÕES (concurso real)
+# 1. ATRASO DE k-COMBINAÇÕES
 # ============================================================
 class CombinationDelayAnalyzer:
     NAMES = {3: 'TRINCAS', 4: 'QUADRAS', 5: 'QUINAS', 6: 'SENAS'}
@@ -554,7 +544,7 @@ class StructuralAnalyzer:
 
 
 # ============================================================
-# 3. CICLOS — concurso real (PATCH A.2)
+# 3. CICLOS — concurso real
 # ============================================================
 class CycleAnalyzer:
     def __init__(self, contests):
@@ -676,7 +666,7 @@ class CycleAnalyzer:
 
 
 # ============================================================
-# 4. PERFIL SIMPLES (compat)
+# 4. PERFIL SIMPLES
 # ============================================================
 class StructuralProfile:
     def __init__(self, contests, window=100, pct=(25, 75)):
@@ -698,7 +688,7 @@ class StructuralProfile:
 
 
 # ============================================================
-# 5b. ADAPTIVE STRUCTURAL PROFILE (weighted no_overlap)
+# 5b. ADAPTIVE STRUCTURAL PROFILE
 # ============================================================
 class AdaptiveStructuralProfile:
     FEATURE_KEYS = ('pares', 'moldura', 'primos', 'soma', 'amplitude', 'fibo')
@@ -756,7 +746,7 @@ class AdaptiveStructuralProfile:
                 source[key] = f"{self.window_mode}:{len(feats)}"
 
         elif self.window_mode == 'weighted':
-            # Blocos NÃO SOBREPOSTOS (patch A.1)
+            # Blocos NÃO sobrepostos
             n_total = len(self.contests)
             slices = []
             prev = 0
@@ -770,7 +760,7 @@ class AdaptiveStructuralProfile:
             if not slices:
                 raise ValueError("janelas inválidas em window_mode='weighted'")
 
-            per_contest = []  # (feat_dict, weight)
+            per_contest = []
             for block, w in slices:
                 if not block:
                     continue
@@ -959,7 +949,7 @@ class FixedNumberAnalyzer:
 
 
 # ============================================================
-# 5d. STRUCTURAL PATTERN ANALYZER (empty sample fix)
+# 5d. STRUCTURAL PATTERN ANALYZER
 # ============================================================
 class StructuralPatternAnalyzer:
     def __init__(self, contests):
@@ -1093,24 +1083,95 @@ class AdaptiveGameScorer:
         return scored
 
     def select_best(self, games, n_select):
-        return [g for _, g in self.rank(games)[:n_select]]
+        return [g for _, g in ranked[:n_select]] if (ranked := self.rank(games)) else []
 
     def filter_valid(self, games):
         return [g for g in games if self.profile.passes(g)]
 
 
 # ============================================================
-# 5f. LINE / COLUMN ANALYZER (v3.1 — volante 5×5)
+# 5f-pre. DP para contar matrizes 5×5 0-1 com somas fixadas
+# ============================================================
+def _count_joint_matrices_cached(row_sums, col_sums):
+    """
+    Número de matrizes 5×5 0-1 com somas de linha = row_sums
+    e somas de coluna = col_sums.
+
+    Equivale ao número de 15-subconjuntos de {1..25} que produzem a
+    distribuição conjunta (row_sums, col_sums). DP com memoização.
+    """
+    key = (tuple(row_sums), tuple(col_sums))
+    if key in _JOINT_COUNT_CACHE:
+        return _JOINT_COUNT_CACHE[key]
+
+    from functools import lru_cache
+
+    target_r = tuple(int(x) for x in row_sums)
+    target_c = tuple(int(x) for x in col_sums)
+
+    if (sum(target_r) != sum(target_c) or sum(target_r) != 15
+            or any(x < 0 or x > 5 for x in target_r)
+            or any(x < 0 or x > 5 for x in target_c)):
+        _JOINT_COUNT_CACHE[key] = 0
+        return 0
+
+    @lru_cache(maxsize=None)
+    def dp(row_idx, col_idx, col_state, row_count):
+        if row_idx == 5:
+            return 1 if col_state == target_c else 0
+
+        target_row = target_r[row_idx]
+
+        if row_count > target_row:
+            return 0
+        if row_count + (5 - col_idx) < target_row:
+            return 0
+        for j in range(5):
+            rem = (5 - row_idx) if j >= col_idx else (4 - row_idx)
+            if col_state[j] + rem < target_c[j]:
+                return 0
+
+        ways = 0
+
+        # Célula = 0
+        if col_idx < 4:
+            ways += dp(row_idx, col_idx + 1, col_state, row_count)
+        else:
+            if row_count == target_row:
+                ways += dp(row_idx + 1, 0, col_state, 0)
+
+        # Célula = 1
+        if col_state[col_idx] < target_c[col_idx]:
+            new_col = list(col_state)
+            new_col[col_idx] += 1
+            new_col = tuple(new_col)
+            new_rc = row_count + 1
+            if col_idx < 4:
+                ways += dp(row_idx, col_idx + 1, new_col, new_rc)
+            else:
+                if new_rc == target_row:
+                    ways += dp(row_idx + 1, 0, new_col, 0)
+
+        return ways
+
+    result = dp(0, 0, (0,) * 5, 0)
+    _JOINT_COUNT_CACHE[key] = result
+    return result
+
+
+# ============================================================
+# 5f. LINE / COLUMN ANALYZER (v3.2)
 # ============================================================
 class LineColumnAnalyzer:
     """
-    Analisa o volante 5×5:
-      - distribuição L1..L5, C1..C5 por concurso
-      - padrões posicionais e ordenados
-      - P(posição) = ∏ C(5, rᵢ) / C(25, 15)
-      - atraso/intervalos com concurso real
-      - padrões conjuntos linha×coluna
-      - condições condicionais
+    Analisa o volante 5×5.
+
+    v3.2 — Correções sobre v3.1:
+      A. Categorização por frequência (frequente/intermediario/raro)
+      B. μ(gap) SEMPRE calculado só sobre gaps CONCLUÍDOS
+      C. P_teo para padrões ordenados (soma de permutações)
+      D. Labels "maior atraso atual (NÃO preditivo)"
+      E. Joint: P_teo_joint via DP + min_count + obs/exp
 
     ⚠️  Atraso NÃO é previsão. Frequência histórica é descritiva.
     """
@@ -1148,6 +1209,45 @@ class LineColumnAnalyzer:
             num *= comb(5, r)
         return num / comb(25, 15)
 
+    @staticmethod
+    def theoretical_prob_sorted(pattern):
+        if sum(pattern) != 15:
+            return 0.0
+        if any(r < 0 or r > 5 for r in pattern):
+            return 0.0
+        counter = Counter(pattern)
+        perms = factorial(5)
+        for v in counter.values():
+            perms //= factorial(v)
+        num = 1
+        for r in pattern:
+            num *= comb(5, r)
+        return perms * num / comb(25, 15)
+
+    @staticmethod
+    def theoretical_prob_joint(linhas, colunas):
+        count = _count_joint_matrices_cached(linhas, colunas)
+        return count / comb(25, 15)
+
+    @staticmethod
+    def _category(count, n_total):
+        if n_total <= 0:
+            return 'raro'
+        freq = count / n_total
+        if freq >= 0.005:
+            return 'frequente'
+        elif freq >= 0.001:
+            return 'intermediario'
+        else:
+            return 'raro'
+
+    @staticmethod
+    def _empirical_percentile(gaps, current_delay):
+        if len(gaps) < 5:
+            return None
+        count_le = sum(1 for g in gaps if g <= current_delay)
+        return count_le / len(gaps) * 100.0
+
     def pattern_stats(self, which='linhas'):
         concursos = [c['concurso'] for c in self.contests]
         stats = {}
@@ -1169,13 +1269,14 @@ class LineColumnAnalyzer:
                 s['last_conc'] = concursos[idx]
         return stats, concursos
 
-    def ranking(self, which='linhas', min_count=1, method='delay'):
+    def ranking(self, which='linhas', min_count=3, method='delay'):
         stats, concursos = self.pattern_stats(which)
         if not concursos:
             return []
         last_conc = concursos[-1]
         n_total = len(concursos)
         rows = []
+
         for pat, s in stats.items():
             if s['count'] < min_count:
                 continue
@@ -1196,18 +1297,25 @@ class LineColumnAnalyzer:
             if score is None:
                 continue
 
-            p_teo = (self.theoretical_prob(pat)
-                     if which in ('linhas', 'colunas') else None)
+            if which in ('linhas', 'colunas'):
+                p_teo = self.theoretical_prob(pat)
+            else:
+                p_teo = self.theoretical_prob_sorted(pat)
+
             exp_count = p_teo * n_total if p_teo is not None else None
+            emp = self._empirical_percentile(gaps, delay)
+
             rows.append({
                 'pattern': pat, 'count': s['count'],
                 'freq': s['count'] / n_total,
+                'category': self._category(s['count'], n_total),
                 'last_conc': s['last_conc'], 'current_delay': delay,
                 'mean_gap': mu, 'std_gap': sd, 'max_gap': s['max_gap'],
                 'n_gaps': len(gaps),
                 'p_teo': p_teo, 'exp_count': exp_count,
                 'obs_vs_exp': (s['count'] / exp_count
                                if exp_count and exp_count > 0 else None),
+                'empirical_percentile': emp,
                 'score': float(score), 'method': method,
             })
         rows.sort(key=lambda r: r['score'], reverse=True)
@@ -1232,13 +1340,15 @@ class LineColumnAnalyzer:
             last_seen[key] = conc
         return joint, concursos
 
-    def joint_ranking(self, top_n=20, min_count=1):
+    def joint_ranking(self, top_n=20, min_count=3,
+                      compute_theoretical=True, sort_by='delay'):
         joint, concursos = self.joint_stats()
         if not concursos:
             return []
         last_conc = concursos[-1]
         n_total = len(concursos)
         rows = []
+
         for key, s in joint.items():
             if s['count'] < min_count:
                 continue
@@ -1249,11 +1359,34 @@ class LineColumnAnalyzer:
             rows.append({
                 'linhas': key[0], 'colunas': key[1],
                 'count': s['count'], 'freq': s['count'] / n_total,
+                'category': self._category(s['count'], n_total),
                 'last_conc': s['last_conc'], 'current_delay': delay,
                 'mean_gap': mu, 'std_gap': sd, 'max_gap': s['max_gap'],
                 'n_gaps': len(gaps),
+                'empirical_percentile': self._empirical_percentile(gaps, delay),
             })
-        rows.sort(key=lambda r: r['current_delay'], reverse=True)
+
+        if compute_theoretical and rows:
+            for r in rows:
+                cnt = _count_joint_matrices_cached(r['linhas'], r['colunas'])
+                r['p_teo_joint'] = cnt / comb(25, 15)
+                r['exp_count_joint'] = r['p_teo_joint'] * n_total
+                r['obs_vs_exp_joint'] = (r['count'] / r['exp_count_joint']
+                                          if r['exp_count_joint'] > 0 else None)
+
+        if sort_by == 'delay':
+            rows.sort(key=lambda r: r['current_delay'], reverse=True)
+        elif sort_by == 'obs_vs_exp':
+            rows.sort(key=lambda r: (r.get('obs_vs_exp_joint') or 0),
+                      reverse=True)
+        elif sort_by == 'expected_excess':
+            rows.sort(
+                key=lambda r: (r['current_delay']
+                               / max(1, r.get('exp_count_joint') or 1)),
+                reverse=True)
+        else:
+            rows.sort(key=lambda r: r['current_delay'], reverse=True)
+
         return rows[:top_n]
 
     def conditioning(self, condition_fn, description="condição"):
@@ -1274,13 +1407,6 @@ class LineColumnAnalyzer:
                 col_agg[i] += v
         out['linhas_mean_per_concurso'] = (lin_agg / n_hits).tolist()
         out['colunas_mean_per_concurso'] = (col_agg / n_hits).tolist()
-        out['linhas_dist'] = [defaultdict(int) for _ in range(5)]
-        out['colunas_dist'] = [defaultdict(int) for _ in range(5)]
-        for f in hits:
-            for i, v in enumerate(f['linhas']):
-                out['linhas_dist'][i][v] += 1
-            for i, v in enumerate(f['colunas']):
-                out['colunas_dist'][i][v] += 1
         return out
 
     def print_full_report(self, top_n=10):
@@ -1309,56 +1435,93 @@ class LineColumnAnalyzer:
                   f"completas={sum(1 for v in vals if v==5)}")
 
         for which in ('linhas', 'colunas'):
-            rows = self.ranking(which=which, method='delay', min_count=2)
-            print(f"\n   TOP {top_n} PADRÕES POSICIONAIS DE "
-                  f"{which.upper()} MAIS ATRASADOS:")
-            print(f"   {'padrão':<20} │ {'N':>4} │ {'freq%':>6} │ "
-                  f"{'atraso':>6} │ {'μ(gap)':>6} │ {'máx':>4} │ "
-                  f"{'P_teo%':>7} │ {'exp':>6}")
-            print("   " + "─" * 78)
+            rows = self.ranking(which=which, method='delay', min_count=3)
+            print(f"\n   ⚠️  Padrões posicionais de {which.upper()} com "
+                  f"MAIOR ATRASO ATUAL  (⚠️ atraso NÃO é previsão)")
+            print(f"   μ(gap) = média dos gaps CONCLUÍDOS (intervalo em "
+                  f"andamento NÃO entra)")
+            hdr = (f"   {'padrão':<20} │ {'N':>4} │ {'freq%':>6} │ "
+                   f"{'cat':<13} │ {'atraso':>7} │ {'μ(gap)':>6} │ "
+                   f"{'σ':>5} │ {'nGap':>4} │ {'%ileEmp':>7} │ "
+                   f"{'P_teo%':>7} │ {'exp':>6}")
+            print(hdr)
+            print("   " + "─" * len(hdr))
             for r in rows[:top_n]:
-                pat_str = '-'.join(str(x) for x in r['pattern'])
+                pat = '-'.join(str(x) for x in r['pattern'])
                 mu = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
-                pt = (f"{r['p_teo']*100:.2f}" if r['p_teo'] is not None else '—')
-                ex = (f"{r['exp_count']:.1f}" if r['exp_count'] is not None else '—')
-                print(f"   {pat_str:<20} │ {r['count']:>4} │ "
-                      f"{r['freq']*100:>6.2f} │ {r['current_delay']:>6} │ "
-                      f"{mu:>6} │ {r['max_gap']:>4} │ {pt:>7} │ {ex:>6}")
+                sd = f"{r['std_gap']:.2f}" if r['std_gap'] is not None else '—'
+                emp = (f"{r['empirical_percentile']:.0f}"
+                       if r['empirical_percentile'] is not None else '—')
+                pt = (f"{r['p_teo']*100:.2f}"
+                      if r['p_teo'] is not None else '—')
+                ex = (f"{r['exp_count']:.1f}"
+                      if r['exp_count'] is not None else '—')
+                print(f"   {pat:<20} │ {r['count']:>4} │ "
+                      f"{r['freq']*100:>6.2f} │ {r['category']:<13} │ "
+                      f"{r['current_delay']:>7} │ {mu:>6} │ {sd:>5} │ "
+                      f"{r['n_gaps']:>4} │ {emp:>7} │ {pt:>7} │ {ex:>6}")
 
         for which in ('linhas_sorted', 'colunas_sorted'):
-            rows = self.ranking(which=which, method='delay', min_count=2)
-            label = ("LINHAS (ordenado)" if 'linhas' in which
-                     else "COLUNAS (ordenado)")
-            print(f"\n   TOP {top_n} PADRÕES {label} MAIS ATRASADOS:")
-            print(f"   {'padrão':<20} │ {'N':>4} │ {'freq%':>6} │ "
-                  f"{'atraso':>6} │ {'μ(gap)':>6} │ {'máx':>4}")
-            print("   " + "─" * 62)
+            rows = self.ranking(which=which, method='delay', min_count=3)
+            label = ("LINHAS ordenado" if 'linhas' in which
+                     else "COLUNAS ordenado")
+            print(f"\n   ⚠️  Padrões {label} com MAIOR ATRASO ATUAL  "
+                  f"(⚠️ NÃO preditivo)")
+            hdr = (f"   {'padrão':<20} │ {'N':>4} │ {'freq%':>6} │ "
+                   f"{'cat':<13} │ {'atraso':>7} │ {'μ(gap)':>6} │ "
+                   f"{'nGap':>4} │ {'%ileEmp':>7} │ {'P_teo%':>7} │ "
+                   f"{'exp':>6} │ {'obs/exp':>7}")
+            print(hdr)
+            print("   " + "─" * len(hdr))
             for r in rows[:top_n]:
-                pat_str = '-'.join(str(x) for x in r['pattern'])
+                pat = '-'.join(str(x) for x in r['pattern'])
                 mu = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
-                print(f"   {pat_str:<20} │ {r['count']:>4} │ "
-                      f"{r['freq']*100:>6.2f} │ {r['current_delay']:>6} │ "
-                      f"{mu:>6} │ {r['max_gap']:>4}")
+                emp = (f"{r['empirical_percentile']:.0f}"
+                       if r['empirical_percentile'] is not None else '—')
+                pt = (f"{r['p_teo']*100:.2f}"
+                      if r['p_teo'] is not None else '—')
+                ex = (f"{r['exp_count']:.1f}"
+                      if r['exp_count'] is not None else '—')
+                oe = (f"{r['obs_vs_exp']:.2f}"
+                      if r['obs_vs_exp'] is not None else '—')
+                print(f"   {pat:<20} │ {r['count']:>4} │ "
+                      f"{r['freq']*100:>6.2f} │ {r['category']:<13} │ "
+                      f"{r['current_delay']:>7} │ {mu:>6} │ "
+                      f"{r['n_gaps']:>4} │ {emp:>7} │ {pt:>7} │ "
+                      f"{ex:>6} │ {oe:>7}")
 
-        print(f"\n   TOP {top_n} PADRÕES CONJUNTOS (linhas × colunas) "
-              f"MAIS ATRASADOS:")
-        print(f"   {'linhas':<12} {'colunas':<12} │ {'N':>4} │ "
-              f"{'freq%':>6} │ {'atraso':>6} │ {'μ(gap)':>6}")
-        print("   " + "─" * 62)
-        for r in self.joint_ranking(top_n=top_n, min_count=2):
+        print(f"\n   ⚠️  Padrões CONJUNTOS (linhas × colunas) com "
+              f"MAIOR ATRASO ATUAL  (⚠️ NÃO preditivo)")
+        print(f"   min_count=3 — padrões raríssimos excluídos. "
+              f"P_teo via matrizes 5×5.")
+        rows = self.joint_ranking(top_n=top_n, min_count=3,
+                                  compute_theoretical=True)
+        hdr = (f"   {'linhas':<12} {'colunas':<12} │ {'N':>4} │ "
+               f"{'freq%':>6} │ {'cat':<13} │ {'atraso':>7} │ "
+               f"{'μ(gap)':>6} │ {'P_teo%':>10} │ {'obs/exp':>7}")
+        print(hdr)
+        print("   " + "─" * len(hdr))
+        for r in rows:
             lin = '-'.join(str(x) for x in r['linhas'])
             col = '-'.join(str(x) for x in r['colunas'])
             mu = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
+            pt = (f"{r['p_teo_joint']*100:.4f}"
+                  if r.get('p_teo_joint') is not None else '—')
+            oe = (f"{r['obs_vs_exp_joint']:.2f}"
+                  if r.get('obs_vs_exp_joint') is not None else '—')
             print(f"   {lin:<12} {col:<12} │ {r['count']:>4} │ "
-                  f"{r['freq']*100:>6.2f} │ {r['current_delay']:>6} │ "
-                  f"{mu:>6}")
+                  f"{r['freq']*100:>6.2f} │ {r['category']:<13} │ "
+                  f"{r['current_delay']:>7} │ {mu:>6} │ "
+                  f"{pt:>10} │ {oe:>7}")
 
-        print(f"\n   CONDIÇÕES DE EXEMPLO:")
+        print(f"\n   CONDIÇÕES (específicas ≠ agregadas):")
         examples = [
-            ("L1 com 4 dezenas", lambda f: f['linhas'][0] == 4),
-            ("C1 com 4 dezenas", lambda f: f['colunas'][0] == 4),
-            ("Alguma linha completa", lambda f: f['linhas_completas'] >= 1),
-            ("Alguma coluna completa", lambda f: f['colunas_completas'] >= 1),
+            ("L1 com 4 dezenas  [específica]", lambda f: f['linhas'][0] == 4),
+            ("C1 com 4 dezenas  [específica]", lambda f: f['colunas'][0] == 4),
+            ("ALGUMA linha completa  [agregada]",
+             lambda f: f['linhas_completas'] >= 1),
+            ("ALGUMA coluna completa  [agregada]",
+             lambda f: f['colunas_completas'] >= 1),
             ("Linha vazia", lambda f: f['linhas_vazias'] >= 1),
             ("Coluna vazia", lambda f: f['colunas_vazias'] >= 1),
         ]
@@ -1373,8 +1536,10 @@ class LineColumnAnalyzer:
             print(f"       μ colunas: "
                   f"{[round(x, 2) for x in c['colunas_mean_per_concurso']]}")
 
-        print(f"\n   ⚠️  Atraso NÃO é previsão. P(posição) é referência "
-              f"matemática. Frequência histórica é descritiva.")
+        print(f"\n   ⚠️  Atraso NÃO é previsão. %ileEmp = posição do atraso "
+              f"atual entre gaps CONCLUÍDOS.")
+        print(f"   ⚠️  P_teo é referência combinatória. obs/exp próximo de 1 "
+              f"= conforme o esperado por acaso.")
 
     def per_concurso_rows(self):
         out = []
@@ -1415,50 +1580,62 @@ class LineColumnAnalyzer:
             print(f"   💾 {p}")
 
         for which in ('linhas', 'colunas', 'linhas_sorted', 'colunas_sorted'):
-            rk = self.ranking(which=which, method='delay', min_count=1)
+            rk = self.ranking(which=which, method='delay', min_count=3)
             p = os.path.join(out_dir, f'atrasos_{which}.csv')
             with open(p, 'w', newline='', encoding='utf-8') as f:
                 w = csv.writer(f)
-                w.writerow(['pattern', 'count', 'freq', 'last_conc',
-                            'current_delay', 'mean_gap', 'std_gap',
-                            'max_gap', 'n_gaps', 'p_teo', 'exp_count',
-                            'obs_vs_exp', 'version'])
+                w.writerow(['pattern', 'count', 'freq', 'category',
+                            'last_conc', 'current_delay',
+                            'mean_gap', 'std_gap', 'max_gap', 'n_gaps',
+                            'empirical_percentile',
+                            'p_teo', 'exp_count', 'obs_vs_exp', 'version'])
                 for r in rk:
                     pat = '-'.join(str(x) for x in r['pattern'])
-                    w.writerow([pat, r['count'], round(r['freq'], 6),
-                                r['last_conc'], r['current_delay'],
-                                (round(r['mean_gap'], 4)
-                                 if r['mean_gap'] is not None else None),
-                                (round(r['std_gap'], 4)
-                                 if r['std_gap'] is not None else None),
-                                r['max_gap'], r['n_gaps'],
-                                (round(r['p_teo'], 8)
-                                 if r['p_teo'] is not None else None),
-                                (round(r['exp_count'], 4)
-                                 if r['exp_count'] is not None else None),
-                                (round(r['obs_vs_exp'], 4)
-                                 if r['obs_vs_exp'] is not None else None),
-                                VERSION])
+                    w.writerow([
+                        pat, r['count'], round(r['freq'], 6),
+                        r['category'], r['last_conc'], r['current_delay'],
+                        (round(r['mean_gap'], 4)
+                         if r['mean_gap'] is not None else None),
+                        (round(r['std_gap'], 4)
+                         if r['std_gap'] is not None else None),
+                        r['max_gap'], r['n_gaps'],
+                        (round(r['empirical_percentile'], 2)
+                         if r['empirical_percentile'] is not None else None),
+                        (round(r['p_teo'], 8)
+                         if r['p_teo'] is not None else None),
+                        (round(r['exp_count'], 4)
+                         if r['exp_count'] is not None else None),
+                        (round(r['obs_vs_exp'], 4)
+                         if r['obs_vs_exp'] is not None else None),
+                        VERSION,
+                    ])
             files.append(p)
             print(f"   💾 {p}")
 
         p = os.path.join(out_dir, 'padroes_conjuntos_linhas_colunas.csv')
-        rows = self.joint_ranking(top_n=100000, min_count=1)
+        rows = self.joint_ranking(top_n=100000, min_count=1,
+                                  compute_theoretical=False)
         with open(p, 'w', newline='', encoding='utf-8') as f:
             w = csv.writer(f)
-            w.writerow(['linhas', 'colunas', 'count', 'freq',
+            w.writerow(['linhas', 'colunas', 'count', 'freq', 'category',
                         'last_conc', 'current_delay', 'mean_gap',
-                        'std_gap', 'max_gap', 'n_gaps', 'version'])
+                        'std_gap', 'max_gap', 'n_gaps',
+                        'empirical_percentile', 'version'])
             for r in rows:
                 lin = '-'.join(str(x) for x in r['linhas'])
                 col = '-'.join(str(x) for x in r['colunas'])
-                w.writerow([lin, col, r['count'], round(r['freq'], 6),
-                            r['last_conc'], r['current_delay'],
-                            (round(r['mean_gap'], 4)
-                             if r['mean_gap'] is not None else None),
-                            (round(r['std_gap'], 4)
-                             if r['std_gap'] is not None else None),
-                            r['max_gap'], r['n_gaps'], VERSION])
+                w.writerow([
+                    lin, col, r['count'], round(r['freq'], 6),
+                    r['category'], r['last_conc'], r['current_delay'],
+                    (round(r['mean_gap'], 4)
+                     if r['mean_gap'] is not None else None),
+                    (round(r['std_gap'], 4)
+                     if r['std_gap'] is not None else None),
+                    r['max_gap'], r['n_gaps'],
+                    (round(r['empirical_percentile'], 2)
+                     if r['empirical_percentile'] is not None else None),
+                    VERSION,
+                ])
         files.append(p)
         print(f"   💾 {p}")
 
@@ -1906,7 +2083,7 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
 
 
 # ============================================================
-# 8b. BACKTEST ADAPTATIVO (same pool + harmonizado + Holm)
+# 8b. BACKTEST ADAPTATIVO
 # ============================================================
 def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                            prize_mode, prizes_hist):
@@ -1941,13 +2118,12 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                   f"profile falhou ({e})")
             continue
 
-        # PATCH A.5: UMA pool por concurso; A e B consomem dela
+        # UMA pool por concurso
         if real_ok:
             pool_size = max(30, n_games * 4)
             cand = adapter.generate(train, local_profile, pool_size,
                                     seed=seed * 997 + i)
             if cand and len(cand) >= n_games:
-                # A) scored: filtra + reranking por distância
                 valid = [g for g in cand if local_profile.passes(g)]
                 if len(valid) >= n_games:
                     local_scorer = AdaptiveGameScorer(local_profile)
@@ -1959,7 +2135,6 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                         'hits': [len(set(g) & set(test['dezenas']))
                                  for g in top],
                     })
-                # B) unscored: MESMA pool, amostra aleatória sem filtro
                 rng_local = random.Random(seed * 997 + i + 1)
                 pick = rng_local.sample(cand, n_games)
                 arms['real_unscored'].append({
@@ -2370,16 +2545,33 @@ def export_full_report_txt(contests, delays_all, bt_result=None,
             w(f"{key}: μ={np.mean(vals):.2f} σ={np.std(vals):.2f} "
               f"máx={max(vals)} vazias={sum(1 for v in vals if v==0)} "
               f"completas={sum(1 for v in vals if v==5)}")
-        w("\nTop padrões de linhas mais atrasados:")
-        for r in lc.ranking('linhas', method='delay', min_count=2)[:5]:
-            pat = '-'.join(str(x) for x in r['pattern'])
-            w(f"  {pat}  N={r['count']} atraso={r['current_delay']} "
-              f"P_teo={r['p_teo']*100:.2f}%")
-        w("\nTop padrões de colunas mais atrasados:")
-        for r in lc.ranking('colunas', method='delay', min_count=2)[:5]:
-            pat = '-'.join(str(x) for x in r['pattern'])
-            w(f"  {pat}  N={r['count']} atraso={r['current_delay']} "
-              f"P_teo={r['p_teo']*100:.2f}%")
+
+        for which in ('linhas', 'colunas', 'linhas_sorted', 'colunas_sorted'):
+            label = {'linhas': 'POSICIONAL DE LINHAS',
+                     'colunas': 'POSICIONAL DE COLUNAS',
+                     'linhas_sorted': 'ORDENADO DE LINHAS',
+                     'colunas_sorted': 'ORDENADO DE COLUNAS'}[which]
+            w(f"\nTop padrões {label} com MAIOR ATRASO ATUAL "
+              f"(⚠️ NÃO preditivo):")
+            for r in lc.ranking(which, method='delay', min_count=3)[:5]:
+                pat = '-'.join(str(x) for x in r['pattern'])
+                pt = f"{r['p_teo']*100:.2f}" if r['p_teo'] is not None else '—'
+                emp = (f"{r['empirical_percentile']:.0f}"
+                       if r['empirical_percentile'] is not None else '—')
+                w(f"  {pat}  N={r['count']} cat={r['category']} "
+                  f"atraso={r['current_delay']} nGap={r['n_gaps']} "
+                  f"%ileEmp={emp} P_teo={pt}%")
+        w("\nTop padrões CONJUNTOS com MAIOR ATRASO ATUAL (⚠️ NÃO preditivo):")
+        for r in lc.joint_ranking(top_n=5, min_count=3)[:5]:
+            lin = '-'.join(str(x) for x in r['linhas'])
+            col = '-'.join(str(x) for x in r['colunas'])
+            pt = (f"{r['p_teo_joint']*100:.4f}"
+                  if r.get('p_teo_joint') is not None else '—')
+            oe = (f"{r['obs_vs_exp_joint']:.2f}"
+                  if r.get('obs_vs_exp_joint') is not None else '—')
+            w(f"  lin={lin} col={col}  N={r['count']} "
+              f"cat={r['category']} atraso={r['current_delay']} "
+              f"P_teo={pt}% obs/exp={oe}")
 
     if bt_result is not None:
         w("\n" + "=" * 100)
@@ -2513,6 +2705,10 @@ def export_html_report(contests, delays_all, bt_result=None,
 
     if line_col_analyzer is not None:
         parts.append("<h2>Linhas e Colunas (5×5)</h2>")
+        parts.append(
+            '<div class="warn">⚠️ Rankings mostram <strong>maior atraso atual'
+            '</strong>, não probabilidade futura. P_teo é referência '
+            'combinatória. Atraso atual é intervalo <em>em andamento</em>.</div>')
         lc = line_col_analyzer
         parts.append("<h3>Distribuição</h3>")
         parts.append("<table><thead><tr>"
@@ -2602,10 +2798,6 @@ def export_html_report(contests, delays_all, bt_result=None,
 # ============================================================
 def _validate_adaptive_inputs(fixas, semifixas, excluidas,
                               min_semifixas, max_semifixas):
-    """
-    PATCH A.3: valida sem corrigir silenciosamente.
-    Retorna (errors, warnings).
-    """
     errors = []
     warnings = []
     fixas = list(fixas)
@@ -2928,6 +3120,9 @@ def main():
 
         elif op == '12':
             print("\n🔲 LINHAS E COLUNAS (volante 5×5)")
+            print("   ℹ️  min_count=3: padrões com < 3 ocorrências são omitidos.")
+            print("   ℹ️  μ(gap) = média dos gaps CONCLUÍDOS (sem o atraso atual).")
+            print("   ℹ️  P_teo: combinatória. obs/exp ≈ 1 = conforme esperado.\n")
             lc = LineColumnAnalyzer(contests)
             try:
                 top_n = int(input("   Top N [10]: ").strip() or "10")
