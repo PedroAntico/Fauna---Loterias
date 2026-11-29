@@ -2064,7 +2064,7 @@ def main():
                 print(f"\n❌ {e}")
                 continue
 
-              portfolio = opt.optimize(
+            portfolio = opt.optimize(
                 n_games=n_games,
                 method=method,
                 use_local_search=ls,
