@@ -1738,6 +1738,15 @@ def main():
             ranges = _ask_structural_ranges()
             groups = input_groups(fixed, semifixed, excluded)
             pool = input_pool_size(50000)
+
+            try:
+                n_games = int(input("   Quantidade de jogos [10]: ").strip() or "10")
+                if not 1 <= n_games <= 100:
+                    raise ValueError
+            except ValueError:
+                print("   Quantidade inválida. Usando 10 jogos.")
+                n_games = 10
+
             method = _ask_covering_method()
             weights = _ask_joint_weights() if method == 'joint' else None
             ls = (input("   Local search? (s/n) [s]: ").strip().lower() != 'n')
@@ -1746,8 +1755,8 @@ def main():
                                      min_semifixed=mn, max_semifixed=mx,
                                      excluded=excluded, groups=groups,
                                      use_criteria=True, **ranges)
-            portfolio = opt.optimize(5, pool, method=method,
-                                     use_local_search=ls, joint_weights=weights)
+            portfolio = opt.optimize(n_games, pool, method=method,
+                         use_local_search=ls, joint_weights=weights)
             for i, g in enumerate(portfolio, 1):
                 print(f" {i}. {g}")
             audit_portfolio(portfolio, groups, applied_criteria=True)
