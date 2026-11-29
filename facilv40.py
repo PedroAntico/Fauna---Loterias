@@ -2021,7 +2021,7 @@ def main():
             op_universe = input("   Escolha [1]: ").strip() or "1"
             universe = {"1": "A", "2": "B", "3": "AB"}.get(op_universe, "A")
 
-                        try:
+            try:
                 max_candidates = int(
                     input("   Candidatos para otimização [50000]: ").strip()
                     or "50000")
