@@ -2221,9 +2221,9 @@ def main():
                 st = int(input("   Passo [50]: ").strip() or "50")
             except:
                 ts, te, st = 500, 50, 50
-            es = input("   Excluídas: ").strip()
-            excluded = [int(x) for x in es.split()] if es else []
-            walk_forward_structural(contests, ts, te, st, excluded=excluded)
+                es = input("   Excluídas: ").strip()
+                excluded = [int(x) for x in es.split()] if es else []
+                walk_forward_structural(contests, ts, te, st, excluded=excluded)
 
         elif op == '13':
             try:
