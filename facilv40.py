@@ -2021,7 +2021,7 @@ def main():
             op_universe = input("   Escolha [1]: ").strip() or "1"
             universe = {"1": "A", "2": "B", "3": "AB"}.get(op_universe, "A")
 
-            try:
+                        try:
                 max_candidates = int(
                     input("   Candidatos para otimização [50000]: ").strip()
                     or "50000")
@@ -2030,6 +2030,20 @@ def main():
             except ValueError:
                 print("   Valor inválido. Usando 50000.")
                 max_candidates = 50000
+
+            # QUANTIDADE DE JOGOS
+            while True:
+                try:
+                    n_games = int(
+                        input("   Quantidade de jogos [5]: ").strip() or "5")
+
+                    if n_games < 1:
+                        print("   Informe pelo menos 1 jogo.")
+                        continue
+
+                    break
+                except ValueError:
+                    print("   Digite uma quantidade válida.")
 
             method = _ask_covering_method()
             weights = _ask_joint_weights() if method == 'joint' else None
@@ -2050,8 +2064,8 @@ def main():
                 print(f"\n❌ {e}")
                 continue
 
-            portfolio = opt.optimize(
-                n_games=5,
+              portfolio = opt.optimize(
+                n_games=n_games,
                 method=method,
                 use_local_search=ls,
                 joint_weights=weights,
