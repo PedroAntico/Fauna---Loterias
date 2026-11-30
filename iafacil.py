@@ -1,940 +1,435 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""IAFACIL 2.1 — orquestrador para facilv40 v49.9 e labfacil v3.2.
 
+Não há evidência de previsibilidade de sorteios independentes. Scores são
+heurísticas; validação cronológica é separada da geração final.
 """
-IAFACIL v1.3‑final – Laboratório independente de IA Estrutural
-
-Inclui:
-  - AUC corrigida (ranks médios, ordenação crescente)
-  - Seleção de janela com vantagem sobre acaso explícita
-  - Modelo agregado v1.2.2 como baseline
-  - Modelo individual v1.3 (25 regressões logísticas)
-  - Placebo temporal com re-treinamento
-  - Pré-computação de estruturas
-  - Testes diretos: 7-7-7, quentes ímpares, sequências de pares
-"""
-
-import numpy as np
-from scipy.stats import wilcoxon
+from __future__ import annotations
+import csv
+import json
+import math
+import os
+import random
 from collections import Counter
-import os, random, time, warnings
-from tqdm import tqdm
+from pathlib import Path
+from itertools import combinations
+import numpy as np
 
-warnings.filterwarnings('ignore')
+BASE = Path(__file__).resolve().parent
+try:
+    import facilv40 as gen
+    import labfacil as lab
+except ImportError as exc:
+    raise SystemExit(f"Dependência ausente: {exc}. Coloque os 3 scripts na mesma pasta.")
 
-# ============================================================
-# CONSTANTES
-# ============================================================
-PRIMES = {2,3,5,7,11,13,17,19,23}
-MOLDURA = {1,2,3,4,5,6,10,11,15,16,20,21,22,23,24,25}
-FIBONACCI = {1,2,3,5,8,13,21}
-PREMIO_VALORES = {11:6.0, 12:12.0, 13:30.0, 14:1500.0, 15:1800000.0}
-CUSTO_APOSTA = 3.5
+VERSION = '2.1.0'
+WINDOWS = (10, 25, 50, 100, 200)
 
-# ============================================================
-# CARREGAMENTO DE DADOS
-# ============================================================
-def load_all_contests(csv_file='resultados_lotofacil.csv'):
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    csv_path = os.path.join(base_dir, csv_file)
-    if not os.path.exists(csv_path):
-        return None
-    contests = []
-    with open(csv_path, 'r', encoding='utf-8') as f:
-        for line in f.readlines()[1:]:
-            parts = line.strip().split(';')
-            if len(parts) < 17: continue
-            try:
-                dezenas = [int(x.strip()) for x in parts[2:17] if x.strip()]
-                if len(dezenas) != 15 or len(set(dezenas)) != 15: continue
-                if any(x < 1 or x > 25 for x in dezenas): continue
-                contests.append({'concurso': int(parts[0]), 'data': parts[1], 'dezenas': sorted(dezenas)})
-            except: continue
-    contests.sort(key=lambda x: x['concurso'])
-    print(f"✅ {len(contests)} concursos válidos")
-    return contests
 
-# ============================================================
-# FUNÇÕES AUXILIARES
-# ============================================================
-def freq_janela(contests, inicio, fim, dezenas=range(1,26)):
-    freq = Counter()
-    inicio = max(0, inicio)
-    for c in contests[inicio:fim]:
-        freq.update(c['dezenas'])
-    return {d: freq.get(d, 0) for d in dezenas}
+def read_contests():
+    data = lab.load_all_contests('resultados_lotofacil.csv', verbose=True)
+    if not data:
+        raise RuntimeError('Coloque resultados_lotofacil.csv na mesma pasta.')
+    data = lab.dedupe_contests(data)
+    check = lab.validate_contests(data)
+    if check['blocking']:
+        raise ValueError('Histórico inválido: ' + '; '.join(check['blocking'][:5]))
+    for msg in check['warnings'][:5]:
+        print('⚠️', msg)
+    return data
 
-def calcular_atrasos(contests, indice=None):
-    if indice is None:
-        indice = len(contests)
-    atrasos = {}
+
+def features(contests, idx):
+    """Somente dados anteriores ao índice idx: nenhuma fuga temporal."""
+    history = contests[:idx]
+    if not history:
+        raise ValueError('Histórico insuficiente')
+    counts = np.zeros(25, dtype=float)
+    for c in history[-200:]:
+        for d in c['dezenas']:
+            counts[d-1] += 1
+    last = set(history[-1]['dezenas'])
+    gaps = np.zeros(25, dtype=float)
     for d in range(1, 26):
-        atraso = 0
-        for j in range(indice-1, -1, -1):
-            if d in contests[j]['dezenas']:
+        for age, c in enumerate(reversed(history)):
+            if d in c['dezenas']:
+                gaps[d-1] = age
                 break
-            atraso += 1
-        atrasos[d] = atraso
-    return atrasos
+        else:
+            gaps[d-1] = len(history)
+    # Features invariantes por dezena + contexto. Valores normalizados no treino.
+    out = np.zeros((25, 12), dtype=float)
+    for d in range(1, 26):
+        j = d - 1
+        freq = []
+        for w in WINDOWS:
+            h = history[-w:]
+            freq.append(sum(d in c['dezenas'] for c in h) / len(h))
+        out[j] = [*freq, min(gaps[j], 50)/50, float(d in last),
+                  d/25, float(d % 2 == 0), float(d in gen.PRIMES),
+                  float(d in gen.MOLDURA), counts[j]/max(1, min(200, len(history)))]
+    return out
 
-def linha_coluna(dezenas):
-    linhas = Counter((d-1)//5 for d in dezenas)   # 0..4
-    colunas = Counter((d-1)%5 for d in dezenas)   # 0..4
-    linhas_full = [linhas.get(i, 0) for i in range(5)]
-    colunas_full = [colunas.get(i, 0) for i in range(5)]
-    return linhas_full, colunas_full
 
-def extrair_estrutura(dezenas):
-    d = sorted(dezenas)
-    pares = sum(1 for x in d if x % 2 == 0)
-    impares = 15 - pares
-    primos = sum(1 for x in d if x in PRIMES)
-    moldura = sum(1 for x in d if x in MOLDURA)
-    fibonacci = sum(1 for x in d if x in FIBONACCI)
-    soma = sum(d)
-    amplitude = max(d) - min(d)
-    consecutivos = sum(1 for i in range(len(d)-1) if d[i+1]-d[i] == 1)
-    linhas, colunas = linha_coluna(d)
-    dispersao_linhas = np.std(linhas) if linhas else 0.0
-    dispersao_colunas = np.std(colunas) if colunas else 0.0
-    return {
-        'pares': pares,
-        'impares': impares,
-        'primos': primos,
-        'moldura': moldura,
-        'fibonacci': fibonacci,
-        'soma': soma,
-        'amplitude': amplitude,
-        'consecutivos': consecutivos,
-        'linhas': linhas,
-        'colunas': colunas,
-        'dispersao_linhas': dispersao_linhas,
-        'dispersao_colunas': dispersao_colunas,
-        'dezenas': set(d)
-    }
-
-def zscore_recente(historico, valor_atual, janela=50):
-    base = historico[-janela:] if len(historico) >= janela else historico
-    if len(base) < 2:
-        return 0.0
-    return (valor_atual - np.mean(base)) / (np.std(base) + 1e-9)
-
-def atraso_condicao(historico_bool):
-    atraso = 0
-    for v in reversed(historico_bool):
-        if v:
-            break
-        atraso += 1
-    return atraso
-
-# ============================================================
-# MODELOS
-# ============================================================
-class SoftmaxRegression:
-    def __init__(self, n_classes, lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42):
-        self.n_classes = n_classes
-        self.lr = lr
-        self.epochs = epochs
-        self.l2 = l2
-        self.batch_size = batch_size
-        self.random_state = random_state
+class IndividualAI:
+    """25 regressões logísticas regulares, uma por dezena."""
+    def __init__(self, epochs=110, lr=0.12, l2=0.05):
+        self.epochs, self.lr, self.l2 = epochs, lr, l2
+        self.mu = None
+        self.sd = None
         self.W = None
         self.b = None
-        self.mean_ = None
-        self.std_ = None
 
-    def softmax(self, z):
-        z = z - np.max(z, axis=1, keepdims=True)
-        exp = np.exp(z)
-        return exp / np.sum(exp, axis=1, keepdims=True)
-
-    def fit(self, X, y):
-        n, d = X.shape
-        # Padronização treino
-        self.mean_ = np.mean(X, axis=0)
-        self.std_ = np.std(X, axis=0)
-        self.std_[self.std_ < 1e-9] = 1.0
-        X_scaled = (X - self.mean_) / self.std_
-
-        rng = np.random.default_rng(self.random_state)
-        self.W = rng.normal(0, 0.01, (d, self.n_classes))
-        self.b = np.zeros(self.n_classes)
-        y_onehot = np.eye(self.n_classes)[y]
+    def fit(self, contests, end=None, min_history=150, stride=4, max_samples=700):
+        end = len(contests) if end is None else end
+        starts = list(range(min_history, end, max(1, stride)))[-max_samples:]
+        if len(starts) < 30:
+            raise ValueError('Histórico insuficiente para treinar IA')
+        X = np.stack([features(contests, i) for i in starts])
+        Y = np.zeros((len(starts), 25), dtype=float)
+        for k, i in enumerate(starts):
+            Y[k, np.array(contests[i]['dezenas'])-1] = 1.0
+        self.mu = X.mean(axis=(0, 1))
+        self.sd = X.std(axis=(0, 1))
+        self.sd[self.sd < 1e-8] = 1.0
+        X = (X-self.mu)/self.sd
+        # Um vetor de coeficientes por dezena, mantendo interpretação por posição.
+        self.W = np.zeros((25, X.shape[-1]), dtype=float)
+        self.b = np.full(25, math.log(0.6/0.4))
         for _ in range(self.epochs):
-            idx = rng.permutation(n)
-            X_shuffled = X_scaled[idx]
-            y_shuffled = y_onehot[idx]
-            for start in range(0, n, self.batch_size):
-                end = min(start + self.batch_size, n)
-                X_batch = X_shuffled[start:end]
-                y_batch = y_shuffled[start:end]
-                z = X_batch @ self.W + self.b
-                pred = self.softmax(z)
-                grad_W = (X_batch.T @ (pred - y_batch)) / len(X_batch) + self.l2 * self.W
-                grad_b = np.mean(pred - y_batch, axis=0)
-                self.W -= self.lr * grad_W
-                self.b -= self.lr * grad_b
+            z = np.einsum('nkd,kd->nk', X, self.W) + self.b
+            p = 1.0/(1.0+np.exp(-np.clip(z, -30, 30)))
+            error = p-Y
+            grad = np.einsum('nk,nkd->kd', error, X)/len(X) + self.l2*self.W
+            self.W -= self.lr*grad
+            self.b -= self.lr*error.mean(axis=0)
+        return self
 
-    def predict_proba(self, X):
-        X_scaled = (X - self.mean_) / self.std_
-        z = X_scaled @ self.W + self.b
-        return self.softmax(z)
+    def predict(self, contests):
+        X = (features(contests, len(contests))-self.mu)/self.sd
+        z = (X*self.W).sum(axis=1)+self.b
+        p = 1.0/(1.0+np.exp(-np.clip(z, -30, 30)))
+        # Cada concurso contém exatamente 15 dezenas: calibração de soma.
+        shift_lo, shift_hi = -15.0, 15.0
+        for _ in range(55):
+            shift = (shift_lo+shift_hi)/2
+            q = 1.0/(1.0+np.exp(-np.clip(z+shift, -30, 30)))
+            if q.sum() > 15:
+                shift_hi = shift
+            else:
+                shift_lo = shift
+        return 1.0/(1.0+np.exp(-np.clip(z+(shift_lo+shift_hi)/2, -30, 30)))
 
-    def predict(self, X):
-        return np.argmax(self.predict_proba(X), axis=1)
 
-class LogisticRegressionBinary:
-    def __init__(self, lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42):
-        self.lr = lr
-        self.epochs = epochs
-        self.l2 = l2
-        self.batch_size = batch_size
-        self.random_state = random_state
-        self.weights = None
-        self.bias = 0.0
-        self.mean_ = None
-        self.std_ = None
-
-    def sigmoid(self, z):
-        return 1 / (1 + np.exp(-np.clip(z, -30, 30)))
-
-    def fit(self, X, y):
-        n, d = X.shape
-        self.mean_ = np.mean(X, axis=0)
-        self.std_ = np.std(X, axis=0)
-        self.std_[self.std_ < 1e-9] = 1.0
-        X_scaled = (X - self.mean_) / self.std_
-
-        rng = np.random.default_rng(self.random_state)
-        self.weights = rng.normal(0, 0.01, d)
-        self.bias = 0.0
-        for _ in range(self.epochs):
-            idx = rng.permutation(n)
-            X_shuffled = X_scaled[idx]
-            y_shuffled = y[idx]
-            for start in range(0, n, self.batch_size):
-                end = min(start + self.batch_size, n)
-                X_batch = X_shuffled[start:end]
-                y_batch = y_shuffled[start:end]
-                z = X_batch @ self.weights + self.bias
-                pred = self.sigmoid(z)
-                error = pred - y_batch
-                grad_w = (X_batch.T @ error) / len(X_batch) + self.l2 * self.weights
-                grad_b = np.mean(error)
-                self.weights -= self.lr * grad_w
-                self.bias -= self.lr * grad_b
-
-    def predict_proba(self, X):
-        X_scaled = (X - self.mean_) / self.std_
-        z = X_scaled @ self.weights + self.bias
-        return self.sigmoid(z)
-
-# ============================================================
-# AUC com ranks médios
-# ============================================================
-def auc_roc(y_true, y_score):
-    y_true = np.asarray(y_true)
-    y_score = np.asarray(y_score)
-    n = len(y_true)
-    if n == 0:
-        return 0.5
-    order = np.argsort(y_score)                # ordena crescente
-    y_sorted = y_true[order]
-    scores_sorted = y_score[order]
-    ranks = np.arange(1, n + 1, dtype=float)   # ranks como float
-    i = 0
-    while i < n:
-        j = i + 1
-        while j < n and scores_sorted[j] == scores_sorted[i]:
-            j += 1
-        ranks[i:j] = np.mean(ranks[i:j])
-        i = j
-    n_pos = np.sum(y_sorted)
-    n_neg = n - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return 0.5
-    sum_pos_ranks = np.sum(ranks[y_sorted == 1])
-    return (sum_pos_ranks - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
-
-# ============================================================
-# MAPEAMENTO DE CLASSES ESTRITO
-# ============================================================
-def mapear_classes(y, classes_possiveis):
-    mapa = {int(c): i for i, c in enumerate(classes_possiveis)}
-    y_int = [int(v) for v in y]
-    desconhecidas = sorted(set(y_int) - set(mapa))
-    if desconhecidas:
-        raise ValueError(
-            f"Classes fora do domínio esperado: {desconhecidas}. "
-            f"Classes permitidas: {list(classes_possiveis)}"
-        )
-    y_idx = np.array([mapa[v] for v in y_int], dtype=int)
-    return y_idx, len(classes_possiveis)
-
-CLASSES_PARES = np.arange(5, 11)
-CLASSES_REP = np.arange(5, 16)
-CLASSES_QUENTES = np.arange(0, 11)
-CLASSES_ATR = np.arange(0, 16)
-
-# ============================================================
-# FUNÇÕES PARA MODELO AGREGADO v1.2.2 (baseline)
-# ============================================================
-def construir_estado_v2(contests, idx, janela=10, estruturas=None):
-    if estruturas is None:
-        estruturas = [extrair_estrutura(c['dezenas']) for c in contests]
-    if idx == 0:
-        return np.zeros(8 * janela + 6)
-    inicio = max(0, idx - janela)
-    features = []
-    for i in range(inicio, idx):
-        est = estruturas[i]
-        features.extend([
-            est['pares'],
-            est['impares'],
-            est['primos'],
-            est['moldura'],
-            est['soma'],
-            est['amplitude'],
-            est['consecutivos'],
-            1 if contests[i]['dezenas'][-1] % 2 == 0 else 0
-        ])
-    while len(features) < 8 * janela:
-        features.append(0.0)
-    pares_recentes = [estruturas[j]['pares'] for j in range(inicio, idx)]
-    freq10 = freq_janela(contests, max(0, idx-10), idx)
-    top10 = [d for d, _ in Counter(freq10).most_common(10)]
-    impares_top10 = sum(1 for d in top10 if d % 2 != 0)
-    pares_top10 = 10 - impares_top10
-    equilibrio_quentes = impares_top10 - pares_top10
-    indicador_777 = 1.0 if len(pares_recentes) >= 3 and pares_recentes[-3:] == [7,7,7] else 0.0
-    proporcao_impares_top10 = impares_top10 / 10.0
-    features.extend([np.mean(pares_recentes[-3:]), np.mean(pares_recentes[-5:]),
-                     np.mean(pares_recentes[-10:]), equilibrio_quentes,
-                     indicador_777, proporcao_impares_top10])
-    return np.array(features, dtype=np.float32)
-
-def preparar_alvos_v2(contests, min_history=500, janela=10, estruturas=None):
-    if estruturas is None:
-        estruturas = [extrair_estrutura(c['dezenas']) for c in contests]
+def hot_cold(contests):
+    print('\n🔥❄️ FREQUÊNCIA E ATRASO (descritivos, não preditivos)')
     n = len(contests)
-    X_list = []
-    y_pares = []
-    y_repetidas = []
-    y_quentes = []
-    y_atrasadas = []
-    idx_list = []
-    for idx in range(min_history, n):
-        estado = construir_estado_v2(contests, idx, janela=janela, estruturas=estruturas)
-        alvo_est = estruturas[idx]
-        atual = alvo_est['dezenas']
-        pares = alvo_est['pares']
-        y_pares.append(pares)
-        if idx > 0:
-            anterior = set(contests[idx-1]['dezenas'])
-            rep = len(anterior & atual)
-        else:
-            rep = 9
-        y_repetidas.append(rep)
-        freq10 = freq_janela(contests, max(0, idx-10), idx)
-        top10 = set(d for d, _ in Counter(freq10).most_common(10))
-        q = len(top10 & atual)
-        y_quentes.append(q)
-        atrasos = calcular_atrasos(contests, indice=idx)
-        atrasadas_set = set(d for d, atr in atrasos.items() if atr >= 5)
-        a = len(atrasadas_set & atual)
-        y_atrasadas.append(a)
-        X_list.append(estado)
-        idx_list.append(idx)
-    X = np.array(X_list, dtype=np.float32)
-    y_pares = np.array(y_pares)
-    y_repetidas = np.array(y_repetidas)
-    y_quentes = np.array(y_quentes)
-    y_atrasadas = np.array(y_atrasadas)
-    return X, y_pares, y_repetidas, y_quentes, y_atrasadas, idx_list
+    f = {w: Counter(d for c in contests[-w:] for d in c['dezenas']) for w in WINDOWS}
+    gaps = lab.CycleAnalyzer(contests).dezena_gaps()
+    ranking = sorted(range(1, 26), key=lambda d: (-f[50][d], d))
+    print('Dez | ' + ' '.join(f'{w:>4}' for w in WINDOWS) + ' | Atraso')
+    for d in ranking:
+        print(f'{d:>3} | ' + ' '.join(f'{f[w][d]:>4}' for w in WINDOWS)
+              + f" | {gaps[d]['current_delay']:>6}")
+    print('Quentes (50):', ranking[:8], '| Frias (50):', ranking[-8:])
+    return f, gaps
 
-def pontuar_conjunto_v2(conjunto, preds, estado_info):
-    pares = sum(1 for x in conjunto if x % 2 == 0)
-    anterior = estado_info['anterior']
-    rep = len(conjunto & anterior)
-    top10 = estado_info['top10']
-    q = len(conjunto & top10)
-    atrasadas_set = estado_info['atrasadas_set']
-    a = len(conjunto & atrasadas_set)
 
-    log_lik = 0.0
-    idx_pares = int(pares) - 5
-    if idx_pares < 0: idx_pares = 0
-    elif idx_pares >= len(preds['pares']): idx_pares = len(preds['pares'])-1
-    log_lik += np.log(preds['pares'][idx_pares] + 1e-9)
+def parse_numbers(raw):
+    if not raw.strip():
+        return []
+    numbers = [int(x) for x in raw.replace(',', ' ').replace(';', ' ').split()]
+    if len(set(numbers)) != len(numbers) or any(d < 1 or d > 25 for d in numbers):
+        raise ValueError('Dezenas devem ser únicas e entre 1 e 25')
+    return sorted(numbers)
 
-    idx_rep = int(rep) - 5
-    if idx_rep < 0: idx_rep = 0
-    elif idx_rep >= len(preds['repetidas']): idx_rep = len(preds['repetidas'])-1
-    log_lik += np.log(preds['repetidas'][idx_rep] + 1e-9)
 
-    idx_quentes = int(q)
-    if idx_quentes < 0: idx_quentes = 0
-    elif idx_quentes >= len(preds['quentes']): idx_quentes = len(preds['quentes'])-1
-    log_lik += np.log(preds['quentes'][idx_quentes] + 1e-9)
+def ask_int(prompt, default, low=1, high=100000):
+    val = input(f'{prompt} [{default}]: ').strip()
+    result = int(val) if val else default
+    if not low <= result <= high:
+        raise ValueError(f'Informe valor entre {low} e {high}')
+    return result
 
-    idx_atr = int(a)
-    if idx_atr < 0: idx_atr = 0
-    elif idx_atr >= len(preds['atrasadas']): idx_atr = len(preds['atrasadas'])-1
-    log_lik += np.log(preds['atrasadas'][idx_atr] + 1e-9)
-    return log_lik
 
-def baseline_estrutural_v2(estado_info, candidatos, dist_marginais):
-    melhor_conjunto = None
-    melhor_loglik = -np.inf
-    for conjunto in candidatos:
-        pares = sum(1 for x in conjunto if x % 2 == 0)
-        rep = len(conjunto & estado_info['anterior'])
-        q = len(conjunto & estado_info['top10'])
-        a = len(conjunto & estado_info['atrasadas_set'])
+def ask_settings():
+    n_games = ask_int('Quantidade de jogos', 5, 1, 100)
+    n_candidates = ask_int('Tamanho do pool', 5000, n_games, 50000)
+    fixed = parse_numbers(input('Fixas (vazio = nenhuma): '))
+    semi = parse_numbers(input('Semifixas (vazio = nenhuma): '))
+    excluded = parse_numbers(input('Excluídas (vazio = nenhuma): '))
+    if set(fixed) & set(excluded):
+        raise ValueError('Fixas e excluídas não podem coincidir')
+    semi = sorted(set(semi)-set(fixed)-set(excluded))
+    if len(fixed) > 15 or 25-len(excluded) < 15:
+        raise ValueError('Fixas/excluídas inviabilizam jogos de 15 dezenas')
+    min_semi = ask_int('Mínimo de semifixas', 0, 0, len(semi)) if semi else 0
+    max_semi = ask_int('Máximo de semifixas', len(semi), min_semi, len(semi)) if semi else 0
+    print('Pool: 1=geração solta, 2=universo A, 3=universo B, 4=universo AB')
+    source = input('Origem [1]: ').strip() or '1'
+    if source not in ('1', '2', '3', '4'):
+        raise ValueError('Origem inválida')
+    use_criteria = input('Aplicar jogos_criterios.txt? [s/N]: ').strip().lower() == 's'
+    use_adaptive = input('Aplicar faixas adaptativas estritas do Lab? [s/N]: ').strip().lower() == 's'
+    return dict(n_games=n_games, n_candidates=n_candidates, fixed=fixed,
+                semifixed=semi, excluded=excluded, min_semifixed=min_semi,
+                max_semifixed=max_semi, source=source,
+                use_criteria=use_criteria, use_adaptive=use_adaptive)
 
-        loglik = 0.0
-        loglik += np.log(dist_marginais['pares'].get(pares, 1e-6) + 1e-9)
-        loglik += np.log(dist_marginais['rep'].get(rep, 1e-6) + 1e-9)
-        loglik += np.log(dist_marginais['quentes'].get(q, 1e-6) + 1e-9)
-        loglik += np.log(dist_marginais['atr'].get(a, 1e-6) + 1e-9)
-        if loglik > melhor_loglik:
-            melhor_loglik = loglik
-            melhor_conjunto = conjunto
-    return melhor_conjunto
 
-def gerar_candidatos(seed, n_candidates=2000):
-    rng = np.random.default_rng(seed)
-    candidatos = []
-    for _ in range(n_candidates):
-        conj = set(rng.choice(range(1,26), 20, replace=False))
-        candidatos.append(conj)
-    return candidatos
-
-def gerar_top20_por_likelihood(preds, estado_info, candidatos):
-    melhor_conjunto = None
-    melhor_loglik = -np.inf
-    for conjunto in candidatos:
-        loglik = pontuar_conjunto_v2(conjunto, preds, estado_info)
-        if loglik > melhor_loglik:
-            melhor_loglik = loglik
-            melhor_conjunto = conjunto
-    return melhor_conjunto
-
-def analise_ia_estrutural_v2(contests, min_history=500, n_backtest=500, n_placebos=50):
-    print(f"\n🧠 IA ESTRUTURAL v1.2.2 (baseline agregado)")
-    n = len(contests)
-    train_end = int(n * 0.6)
-    val_end = int(n * 0.8)
-    oos_inicio = max(val_end, n - n_backtest)
-
-    estruturas = [extrair_estrutura(c['dezenas']) for c in contests]
-
-    print("Selecionando janela...")
-    janelas = [3, 5, 10, 20]
-    melhor_janela = 10
-    melhor_auc = -1
-    for janela in janelas:
-        X, y_pares, y_rep, y_quentes, y_atr, idx_list = preparar_alvos_v2(
-            contests, min_history=min_history, janela=janela, estruturas=estruturas
-        )
-        y_pares_idx, n_pares = mapear_classes(y_pares, CLASSES_PARES)
-        y_rep_idx, n_rep = mapear_classes(y_rep, CLASSES_REP)
-        y_quentes_idx, n_quentes = mapear_classes(y_quentes, CLASSES_QUENTES)
-        y_atr_idx, n_atr = mapear_classes(y_atr, CLASSES_ATR)
-
-        train_mask = [i for i, iv in enumerate(idx_list) if iv < train_end]
-        val_mask = [i for i, iv in enumerate(idx_list) if train_end <= iv < val_end]
-
-        X_train = X[train_mask]
-        y_pares_train = y_pares_idx[train_mask]
-        X_val = X[val_mask]
-        y_pares_val = y_pares_idx[val_mask]
-
-        modelo = SoftmaxRegression(n_classes=n_pares, lr=0.1, epochs=20, l2=0.001,
-                                   batch_size=128, random_state=42)
-        modelo.fit(X_train, y_pares_train)
-        probas_val = modelo.predict_proba(X_val)
-        aucs = []
-        for c in range(n_pares):
-            y_bin = (y_pares_val == c).astype(int)
-            auc = auc_roc(y_bin, probas_val[:, c])
-            aucs.append(auc)
-        auc_media = np.mean(aucs)
-        if auc_media > melhor_auc:
-            melhor_auc = auc_media
-            melhor_janela = janela
-        print(f"   janela={janela}: AUC média = {auc_media:.4f} "
-              f"(vantagem sobre acaso={auc_media-0.5:+.4f})")
-    print(f"   Melhor janela: {melhor_janela} "
-          f"(AUC={melhor_auc:.4f}, vantagem={melhor_auc-0.5:+.4f})")
-
-    X, y_pares, y_rep, y_quentes, y_atr, idx_list = preparar_alvos_v2(
-        contests, min_history=min_history, janela=melhor_janela, estruturas=estruturas
-    )
-    y_pares_idx, n_pares = mapear_classes(y_pares, CLASSES_PARES)
-    y_rep_idx, n_rep = mapear_classes(y_rep, CLASSES_REP)
-    y_quentes_idx, n_quentes = mapear_classes(y_quentes, CLASSES_QUENTES)
-    y_atr_idx, n_atr = mapear_classes(y_atr, CLASSES_ATR)
-
-    train_mask = [i for i, iv in enumerate(idx_list) if iv < train_end]
-    test_mask = [i for i, iv in enumerate(idx_list) if iv >= oos_inicio]
-
-    X_train = X[train_mask]
-    y_pares_train = y_pares_idx[train_mask]
-    y_rep_train = y_rep_idx[train_mask]
-    y_quentes_train = y_quentes_idx[train_mask]
-    y_atr_train = y_atr_idx[train_mask]
-
-    dist_marginais = {
-        'pares': Counter(y_pares[train_mask]),
-        'rep': Counter(y_rep[train_mask]),
-        'quentes': Counter(y_quentes[train_mask]),
-        'atr': Counter(y_atr[train_mask])
-    }
-
-    modelos = {}
-    modelos['pares'] = SoftmaxRegression(n_classes=n_pares, lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42)
-    modelos['pares'].fit(X_train, y_pares_train)
-    modelos['repetidas'] = SoftmaxRegression(n_classes=n_rep, lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42)
-    modelos['repetidas'].fit(X_train, y_rep_train)
-    modelos['quentes'] = SoftmaxRegression(n_classes=n_quentes, lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42)
-    modelos['quentes'].fit(X_train, y_quentes_train)
-    modelos['atrasadas'] = SoftmaxRegression(n_classes=n_atr, lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42)
-    modelos['atrasadas'].fit(X_train, y_atr_train)
-
-    def prever_distribuicao_local(modelos, estado):
-        preds = {}
-        for alvo, modelo in modelos.items():
-            preds[alvo] = modelo.predict_proba(estado.reshape(1, -1))[0]
-        return preds
-
-    acertos_ia = []
-    acertos_estrut = []
-    acertos_aleat = []
-    acertos_freq = []
-    acertos_persist = []
-    rng = np.random.default_rng(42)
-
-    for idx in tqdm(range(oos_inicio, n), desc="OOS v1.2.2"):
-        estado = construir_estado_v2(contests, idx, janela=melhor_janela, estruturas=estruturas)
-        preds = prever_distribuicao_local(modelos, estado)
-
-        freq10 = freq_janela(contests, max(0, idx-10), idx)
-        top10 = set(d for d, _ in Counter(freq10).most_common(10))
-        atrasos = calcular_atrasos(contests, indice=idx)
-        atrasadas_set = set(d for d, atr in atrasos.items() if atr >= 5)
-        anterior = set(contests[idx-1]['dezenas']) if idx > 0 else set()
-        estado_info = {'anterior': anterior, 'top10': top10, 'atrasadas_set': atrasadas_set}
-
-        candidatos = gerar_candidatos(seed=idx, n_candidates=2000)
-        top20_ia = gerar_top20_por_likelihood(preds, estado_info, candidatos)
-        top20_estrut = baseline_estrutural_v2(estado_info, candidatos, dist_marginais)
-        aleatorias = candidatos[rng.integers(0, len(candidatos))]
-        top20_freq = set(sorted(range(1,26), key=lambda d: freq10.get(d,0), reverse=True)[:20])
-        persist = set(anterior)
-        restantes = [d for d in range(1,26) if d not in persist]
-        restantes.sort(key=lambda d: -freq10.get(d,0))
-        persist.update(restantes[:max(0, 20-len(persist))])
-        top20_persist = persist
-
-        alvo = set(contests[idx]['dezenas'])
-        acertos_ia.append(len(top20_ia & alvo))
-        acertos_estrut.append(len(top20_estrut & alvo))
-        acertos_aleat.append(len(aleatorias & alvo))
-        acertos_freq.append(len(top20_freq & alvo))
-        acertos_persist.append(len(top20_persist & alvo))
-
-    arr_ia = np.array(acertos_ia)
-    arr_estrut = np.array(acertos_estrut)
-    arr_aleat = np.array(acertos_aleat)
-    arr_freq = np.array(acertos_freq)
-    arr_persist = np.array(acertos_persist)
-
-    media_ia = np.mean(arr_ia)
-    media_estrut = np.mean(arr_estrut)
-    media_aleat = np.mean(arr_aleat)
-    media_freq = np.mean(arr_freq)
-    media_persist = np.mean(arr_persist)
-
-    print("\n📊 RESULTADOS v1.2.2")
-    print(f"   IA Agregada: {media_ia:.3f}")
-    print(f"   Baseline estrutural: {media_estrut:.3f}")
-    print(f"   Frequência: {media_freq:.3f}")
-    print(f"   Persistência: {media_persist:.3f}")
-    print(f"   Aleatório: {media_aleat:.3f}")
-
-    return arr_ia, arr_aleat, arr_freq, arr_persist, arr_estrut
-
-# ============================================================
-# FUNÇÕES PARA MODELO INDIVIDUAL v1.3
-# ============================================================
-def construir_estado_v3(contests, idx, janela=10, estruturas=None):
-    if estruturas is None:
-        estruturas = [extrair_estrutura(c['dezenas']) for c in contests]
-    if idx == 0:
-        return np.zeros(11 * janela + 8)
-    inicio = max(0, idx - janela)
-    features = []
-    for i in range(inicio, idx):
-        est = estruturas[i]
-        features.extend([
-            est['pares'],
-            est['impares'],
-            est['primos'],
-            est['moldura'],
-            est['fibonacci'],
-            est['soma'],
-            est['amplitude'],
-            est['consecutivos'],
-            1 if contests[i]['dezenas'][-1] % 2 == 0 else 0,
-            est['dispersao_linhas'],
-            est['dispersao_colunas']
-        ])
-    while len(features) < 11 * janela:
-        features.append(0.0)
-
-    pares_recentes = [estruturas[j]['pares'] for j in range(inicio, idx)]
-    media_pares_3 = np.mean(pares_recentes[-3:]) if len(pares_recentes) >= 1 else 0
-    media_pares_5 = np.mean(pares_recentes[-5:]) if len(pares_recentes) >= 1 else 0
-    media_pares_10 = np.mean(pares_recentes[-10:]) if len(pares_recentes) >= 1 else 0
-
-    freq10 = freq_janela(contests, max(0, idx-10), idx)
-    top10 = [d for d, _ in Counter(freq10).most_common(10)]
-    impares_top10 = sum(1 for d in top10 if d % 2 != 0)
-    pares_top10 = 10 - impares_top10
-    equilibrio_quentes = impares_top10 - pares_top10
-    indicador_777 = 1.0 if len(pares_recentes) >= 3 and pares_recentes[-3:] == [7,7,7] else 0.0
-    proporcao_impares_top10 = impares_top10 / 10.0
-
-    pares_hist = [estruturas[j]['pares'] for j in range(max(0, idx-100), idx)]
-    z_pares = zscore_recente(pares_hist, pares_recentes[-1] if pares_recentes else 0)
-
-    condicao_hist = [estruturas[j]['pares'] >= 9 for j in range(0, idx)]
-    atraso_pares_altos = atraso_condicao(condicao_hist)
-
-    features.extend([
-        media_pares_3,
-        media_pares_5,
-        media_pares_10,
-        equilibrio_quentes,
-        indicador_777,
-        proporcao_impares_top10,
-        z_pares,
-        atraso_pares_altos
-    ])
-    return np.array(features[:11 * janela + 8], dtype=np.float32)
-
-def preparar_dataset_individual(contests, min_history=500, janela=10, estruturas=None):
-    if estruturas is None:
-        estruturas = [extrair_estrutura(c['dezenas']) for c in contests]
-    n = len(contests)
-    X_list = []
-    y_list = []
-    idx_list = []
-    for idx in range(min_history, n):
-        estado = construir_estado_v3(contests, idx, janela=janela, estruturas=estruturas)
-        alvo = set(contests[idx]['dezenas'])
-        y_row = np.zeros(25, dtype=np.float32)
-        for d in alvo:
-            y_row[d-1] = 1.0
-        X_list.append(estado)
-        y_list.append(y_row)
-        idx_list.append(idx)
-    return np.array(X_list, dtype=np.float32), np.array(y_list, dtype=np.float32), idx_list
-
-def analise_ia_individual(contests, min_history=500, n_backtest=500, n_placebos=50):
-    print(f"\n🤖 IA INDIVIDUAL v1.3")
-    print(f"   Nota: janela selecionada pela AUC média das 25 marginais; Top20 não participa da seleção.")
-    n = len(contests)
-    train_end = int(n * 0.6)
-    val_end = int(n * 0.8)
-    oos_inicio = max(val_end, n - n_backtest)
-
-    estruturas = [extrair_estrutura(c['dezenas']) for c in contests]
-
-    print("Selecionando janela...")
-    janelas = [3, 5, 10, 20]
-    melhor_janela = 10
-    melhor_auc = -1
-    for janela in janelas:
-        X, y, idx_list = preparar_dataset_individual(contests, min_history=min_history, janela=janela, estruturas=estruturas)
-        train_mask = [i for i, iv in enumerate(idx_list) if iv < train_end]
-        val_mask = [i for i, iv in enumerate(idx_list) if train_end <= iv < val_end]
-        X_train = X[train_mask]
-        y_train = y[train_mask]
-        X_val = X[val_mask]
-        y_val = y[val_mask]
-        aucs = []
-        for d in range(25):
-            modelo = LogisticRegressionBinary(lr=0.1, epochs=20, l2=0.001, batch_size=128, random_state=42)
-            modelo.fit(X_train, y_train[:, d])
-            pred = modelo.predict_proba(X_val)
-            auc = auc_roc(y_val[:, d], pred)
-            aucs.append(auc)
-        auc_media = np.mean(aucs)
-        if auc_media > melhor_auc:
-            melhor_auc = auc_media
-            melhor_janela = janela
-        print(f"   janela={janela}: AUC média = {auc_media:.4f} "
-              f"(vantagem sobre acaso={auc_media-0.5:+.4f})")
-    print(f"   Melhor janela: {melhor_janela} "
-          f"(AUC={melhor_auc:.4f}, vantagem={melhor_auc-0.5:+.4f})")
-
-    X, y, idx_list = preparar_dataset_individual(contests, min_history=min_history, janela=melhor_janela, estruturas=estruturas)
-    train_mask = [i for i, iv in enumerate(idx_list) if iv < train_end]
-    test_mask = [i for i, iv in enumerate(idx_list) if iv >= oos_inicio]
-    X_train = X[train_mask]
-    y_train = y[train_mask]
-
-    modelos = []
-    for d in range(25):
-        modelo = LogisticRegressionBinary(lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=42)
-        modelo.fit(X_train, y_train[:, d])
-        modelos.append(modelo)
-
-    acertos_ia = []
-    acertos_aleat = []
-    acertos_freq = []
-    acertos_persist = []
-    rng = np.random.default_rng(42)
-
-    for idx in tqdm(range(oos_inicio, n), desc="OOS v1.3"):
-        estado = construir_estado_v3(contests, idx, janela=melhor_janela, estruturas=estruturas)
-        probs = np.array([m.predict_proba(estado.reshape(1, -1))[0] for m in modelos])
-        top20 = set((np.argsort(probs)[::-1][:20] + 1).tolist())
-        freq10 = freq_janela(contests, max(0, idx-10), idx)
-        top20_freq = set(sorted(range(1,26), key=lambda d: freq10.get(d,0), reverse=True)[:20])
-        aleatorias = set(rng.choice(range(1, 26), 20, replace=False))
-        anterior = set(contests[idx-1]['dezenas']) if idx > 0 else set()
-        persist = set(anterior)
-        restantes = [d for d in range(1,26) if d not in persist]
-        restantes.sort(key=lambda d: -freq10.get(d,0))
-        persist.update(restantes[:max(0, 20-len(persist))])
-        top20_persist = persist
-        alvo = set(contests[idx]['dezenas'])
-        acertos_ia.append(len(top20 & alvo))
-        acertos_aleat.append(len(aleatorias & alvo))
-        acertos_freq.append(len(top20_freq & alvo))
-        acertos_persist.append(len(top20_persist & alvo))
-
-    arr_ia = np.array(acertos_ia)
-    arr_aleat = np.array(acertos_aleat)
-    arr_freq = np.array(acertos_freq)
-    arr_persist = np.array(acertos_persist)
-
-    media_ia = np.mean(arr_ia)
-    media_aleat = np.mean(arr_aleat)
-    media_freq = np.mean(arr_freq)
-    media_persist = np.mean(arr_persist)
-
-    print("\n📊 RESULTADOS v1.3")
-    print(f"   IA Individual: {media_ia:.3f}")
-    print(f"   Frequência: {media_freq:.3f}")
-    print(f"   Persistência: {media_persist:.3f}")
-    print(f"   Aleatório: {media_aleat:.3f}")
-
-    dif = arr_ia - arr_aleat
-    observado = np.mean(dif)
-    desvio = np.std(dif, ddof=1) if len(dif) > 1 else 0
-    cohens_d = observado / desvio if desvio > 0 else 0
-    w_stat, w_p = wilcoxon(dif)
-    p_ganha = np.mean(dif > 0)
-    p_empata = np.mean(dif == 0)
-    p_perde = np.mean(dif < 0)
-    rng_perm = np.random.default_rng(123)
-    perm_means = np.empty(10000)
-    for k in range(10000):
-        sinais = rng_perm.choice([-1, 1], size=len(dif))
-        perm_means[k] = np.mean(dif * sinais)
-    p_perm = np.mean(np.abs(perm_means) >= abs(observado))
-    rng_boot = np.random.default_rng(42)
-    n_boot = 5000
-    ic_low, ic_high = np.percentile(
-        dif[rng_boot.integers(0, len(dif), size=(n_boot, len(dif)))].mean(axis=1),
-        [2.5, 97.5]
-    )
-    print(f"\n🔍 Teste estatístico (IA vs Aleatório):")
-    print(f"   Diferença média: {observado:+.3f} (IC95%: [{ic_low:.3f}, {ic_high:.3f}])")
-    print(f"   Cohen's d: {cohens_d:+.3f}")
-    print(f"   Wilcoxon: W={w_stat}, p={w_p:.4f}")
-    print(f"   Permutação: p={p_perm:.4f}")
-    print(f"   P(ganha)={p_ganha:.3f}, P(empata)={p_empata:.3f}, P(perde)={p_perde:.3f}")
-
-    print(f"\n🧪 PLACEBO TEMPORAL ({n_placebos} embaralhamentos)")
-    deltas_placebo = []
-    rng_master = np.random.default_rng(20260907)
-    for _ in tqdm(range(n_placebos), desc="Placebos"):
-        contests_placebo = contests.copy()
-        seed_placebo = int(rng_master.integers(0, 2**32 - 1))
-        rng_placebo = np.random.default_rng(seed_placebo)
-        rng_placebo.shuffle(contests_placebo)
-
-        estruturas_placebo = [extrair_estrutura(c['dezenas']) for c in contests_placebo]
-        X_p, y_p, idx_p = preparar_dataset_individual(contests_placebo, min_history=min_history,
-                                                      janela=melhor_janela, estruturas=estruturas_placebo)
-        train_mask_p = [i for i, iv in enumerate(idx_p) if iv < train_end]
-        X_train_p = X_p[train_mask_p]
-        y_train_p = y_p[train_mask_p]
-
-        modelos_p = []
-        for d in range(25):
-            modelo_p = LogisticRegressionBinary(lr=0.1, epochs=50, l2=0.001, batch_size=128, random_state=seed_placebo)
-            modelo_p.fit(X_train_p, y_train_p[:, d])
-            modelos_p.append(modelo_p)
-
-        acertos_ia_p = []
-        acertos_aleat_p = []
-        for idx in range(oos_inicio, n):
-            estado = construir_estado_v3(contests_placebo, idx, janela=melhor_janela, estruturas=estruturas_placebo)
-            probs_p = np.array([m.predict_proba(estado.reshape(1, -1))[0] for m in modelos_p])
-            top20_p = set((np.argsort(probs_p)[::-1][:20] + 1).tolist())
-            alvo_p = set(contests_placebo[idx]['dezenas'])
-            aleatorias_p = set(rng_placebo.choice(range(1,26), 20, replace=False))
-            acertos_ia_p.append(len(top20_p & alvo_p))
-            acertos_aleat_p.append(len(aleatorias_p & alvo_p))
-        if acertos_ia_p:
-            delta_p = np.mean(acertos_ia_p) - np.mean(acertos_aleat_p)
-            deltas_placebo.append(delta_p)
-
-    deltas_placebo = np.array(deltas_placebo)
-    p_placebo = np.mean(deltas_placebo >= observado)
-    ic_placebo_low, ic_placebo_high = np.percentile(deltas_placebo, [2.5, 97.5])
-    print(f"   Δ real (IA - Aleatório): {observado:+.3f}")
-    print(f"   Δ placebo médio: {np.mean(deltas_placebo):+.3f} ± {np.std(deltas_placebo):.3f}")
-    print(f"   Mediana Δ placebo: {np.median(deltas_placebo):+.3f}")
-    print(f"   IC95% placebo: [{ic_placebo_low:+.3f}, {ic_placebo_high:+.3f}]")
-    print(f"   Melhor Δ placebo: {np.max(deltas_placebo):+.3f}")
-    print(f"   Proporção placebo > 0: {np.mean(deltas_placebo > 0):.3f}")
-    print(f"   p-valor empírico (placebos ≥ real): {p_placebo:.4f}")
-
-    return arr_ia, arr_aleat, arr_freq, arr_persist
-
-# ============================================================
-# TESTES DIRETOS
-# ============================================================
-def teste_previsibilidade_pares(contests, min_history=500):
-    print("\n📊 TESTE 1 – Previsibilidade da estrutura de pares")
-    dist_global = Counter()
-    dist_cond = Counter()
-    total_global = 0
-    total_cond = 0
-
-    for idx in range(min_history, len(contests)):
-        pares_atual = extrair_estrutura(contests[idx]['dezenas'])['pares']
-        dist_global[pares_atual] += 1
-        total_global += 1
-        if idx >= 3:
-            p1 = extrair_estrutura(contests[idx-3]['dezenas'])['pares']
-            p2 = extrair_estrutura(contests[idx-2]['dezenas'])['pares']
-            p3 = extrair_estrutura(contests[idx-1]['dezenas'])['pares']
-            if p1 == p2 == p3 == 7:
-                dist_cond[pares_atual] += 1
-                total_cond += 1
-
-    print(f"   Distribuição geral (N={total_global}):")
-    for k in sorted(dist_global):
-        pct = dist_global[k] / total_global * 100
-        print(f"      {k}: {pct:.1f}%")
-
-    print(f"   Após 7-7-7 (N={total_cond}):")
-    if total_cond > 0:
-        for k in sorted(dist_cond):
-            p_cond = dist_cond[k] / total_cond
-            p_global = dist_global[k] / total_global
-            razao = p_cond / p_global if p_global > 0 else np.inf
-            print(f"      {k}: {p_cond*100:.1f}%  (global={p_global*100:.1f}%, razão={razao:.2f})")
+def create_pool(contests, cfg, seed=42):
+    """Delega geração/filtros ao facilv40; análise adaptativa ao labfacil."""
+    if cfg['use_criteria']:
+        gen.load_criteria_games('jogos_criterios.txt')
+    ranges = {}
+    if cfg['use_adaptive']:
+        profile = lab.AdaptiveStructuralProfile(contests, window_mode='recent')
+        for key in ('pares', 'moldura', 'primos', 'soma', 'amplitude'):
+            ranges['range_'+key] = profile.ranges[key]
+        print('Faixas adaptativas:', ranges)
+    optimizer = gen.PortfolioOptimizer(
+        contests, fixed=cfg['fixed'], semifixed=cfg['semifixed'],
+        min_semifixed=cfg['min_semifixed'], max_semifixed=cfg['max_semifixed'],
+        excluded=cfg['excluded'], use_criteria=cfg['use_criteria'], **ranges)
+    if cfg['source'] == '1':
+        random.seed(seed)
+        pool = optimizer.generate_pool(cfg['n_candidates'])
     else:
-        print("      Nenhuma ocorrência de 7-7-7 encontrada.")
-    return dist_global, dist_cond
+        pool = optimizer.generate_universe_pool(
+            universe={'2':'A','3':'B','4':'AB'}[cfg['source']],
+            max_candidates=cfg['n_candidates'], seed=seed)
+    pool = [tuple(sorted(g)) for g in pool]
+    pool = list(dict.fromkeys(pool))
+    if len(pool) < cfg['n_games']:
+        raise RuntimeError(f'Pool insuficiente: {len(pool)} jogos')
+    return optimizer, pool
 
-def teste_quentes_impares(contests, min_history=500):
-    print("\n📊 TESTE 2 – Relação entre quentes ímpares/pares e pares seguintes")
-    relacao = {}
-    for idx in range(min_history, len(contests)):
-        freq10 = freq_janela(contests, max(0, idx-10), idx)
-        top10 = [d for d, _ in Counter(freq10).most_common(10)]
-        impares_top10 = sum(1 for d in top10 if d % 2 != 0)
-        pares_top10 = 10 - impares_top10
-        equilibrio = impares_top10 - pares_top10
-        pares_atual = extrair_estrutura(contests[idx]['dezenas'])['pares']
-        if equilibrio not in relacao:
-            relacao[equilibrio] = {'n': 0, 'soma_pares': 0, 'dist': Counter()}
-        relacao[equilibrio]['n'] += 1
-        relacao[equilibrio]['soma_pares'] += pares_atual
-        relacao[equilibrio]['dist'][pares_atual] += 1
 
-    print(f"   Equilíbrio (impares-pares) -> pares no próximo concurso")
-    for eq in sorted(relacao):
-        n = relacao[eq]['n']
-        media = relacao[eq]['soma_pares'] / n if n > 0 else 0
-        print(f"   Eq={eq:+2d} (N={n:4d}): média pares={media:.2f} | distribuição:", end="")
-        for pares in sorted(relacao[eq]['dist']):
-            pct = relacao[eq]['dist'][pares] / n * 100
-            print(f" {pares}:{pct:.0f}%", end="")
-        print()
-    return relacao
+def score_candidates(pool, probs, contests, ai_weight=0.25):
+    """IA só pesa se validação prévia autorizar. Score relativo, não probabilidade de 15 pontos."""
+    structural = lab.AdaptiveStructuralProfile(contests, window_mode='recent')
+    prior = set(contests[-1]['dezenas'])
+    # Densidade estrutural e probabilidade individual; ambas normalizadas pelo pool.
+    s_ai = np.array([sum(probs[d-1] for d in g)/15 for g in pool])
+    s_struct = np.array([-structural.distance(g) for g in pool])
+    s_rep = np.array([len(prior.intersection(g)) for g in pool], dtype=float)
+    def normalize(a):
+        lo, hi = np.percentile(a, [5, 95])
+        return np.clip((a-lo)/(hi-lo), 0, 1) if hi > lo else np.full(len(a), 0.5)
+    # repetição: sem afirmar previsão, usar somente plausibilidade combinatória.
+    repeat_score = np.exp(-0.5*((s_rep-9)/1.25)**2)
+    return ai_weight*normalize(s_ai) + (1-ai_weight)*(0.80*normalize(s_struct)+0.20*repeat_score)
 
-def teste_todas_sequencias_pares(contests, min_history=500):
-    print("\n📊 TESTE 3 – Memória estrutural de curto prazo (sequências de 3 pares)")
-    sequencias = Counter()
-    for idx in range(min_history+2, len(contests)):
-        p1 = extrair_estrutura(contests[idx-3]['dezenas'])['pares']
-        p2 = extrair_estrutura(contests[idx-2]['dezenas'])['pares']
-        p3 = extrair_estrutura(contests[idx-1]['dezenas'])['pares']
-        pares_atual = extrair_estrutura(contests[idx]['dezenas'])['pares']
-        sequencias[(p1,p2,p3,pares_atual)] += 1
 
-    alvo = (7,7,7)
-    print(f"   Sequências após {alvo[0]}-{alvo[1]}-{alvo[2]}:")
-    for (p1,p2,p3,p4), n in sorted(sequencias.items()):
-        if p1==alvo[0] and p2==alvo[1] and p3==alvo[2]:
-            print(f"      → {p4} pares: {n} ocorrências")
-    return sequencias
-
-# ============================================================
-# INTERFACE PRINCIPAL
-# ============================================================
-def main():
-    print("="*70)
-    print("🧠 IAFACIL v1.3‑final – Laboratório independente de IA Estrutural")
-    print("="*70)
-    contests = load_all_contests('resultados_lotofacil.csv')
-    if not contests:
-        print("❌ Arquivo 'resultados_lotofacil.csv' não encontrado.")
-        return
-    print(f"\n📂 {len(contests)} concursos")
-    print(f"📌 Último: {contests[-1]['concurso']} - {contests[-1]['dezenas']}")
-
-    while True:
-        print("\nOpções:")
-        print("1. Teste 1: Previsibilidade de pares")
-        print("2. Teste 2: Quentes ímpares -> pares seguintes")
-        print("3. Teste 3: Todas as sequências de 3 pares (diagnóstico)")
-        print("4. Executar IA Estrutural v1.2.2 (baseline agregado)")
-        print("5. Executar IA Individual v1.3 (novo modelo)")
-        print("0. Sair")
-        op = input("Escolha: ").strip()
-        if op == '1':
-            teste_previsibilidade_pares(contests)
-        elif op == '2':
-            teste_quentes_impares(contests)
-        elif op == '3':
-            teste_todas_sequencias_pares(contests)
-        elif op == '4':
-            analise_ia_estrutural_v2(contests, 500, 500, 50)
-        elif op == '5':
-            try:
-                min_history = int(input("   Histórico mínimo [500]: ").strip() or "500")
-                n_backtest = int(input("   Concursos para backtest [500]: ").strip() or "500")
-                n_placebos = int(input("   Número de placebos [50]: ").strip() or "50")
-            except:
-                min_history, n_backtest, n_placebos = 500, 500, 50
-            analise_ia_individual(contests, min_history=min_history,
-                                  n_backtest=n_backtest, n_placebos=n_placebos)
-        elif op == '0':
+def select_portfolio(pool, scores, n_games, shortlist_size=600, seed=42):
+    """Shortlist híbrida + Joint real + refinamento condicionado ao score."""
+    rng = np.random.default_rng(seed)
+    n_top = min(len(pool), max(n_games, shortlist_size))
+    best_idx = np.argsort(scores)[-n_top:]
+    shortlist = [pool[int(i)] for i in best_idx]
+    # Joint calcula cobertura de pares/trincas/exposição na shortlist real.
+    joint = gen.JointPortfolioOptimizer(shortlist, n_games, profile=None, seed=seed)
+    weights = {'pair': 0.48, 'triple': 0.37, 'exposure': 0.15, 'structure': 0.0}
+    selected = [tuple(g) for g in joint.select(weights)]
+    # Trocas locais: diversidade Joint e qualidade híbrida; sem duplicatas.
+    score_map = dict(zip(pool, scores))
+    def objective(p):
+        return joint.score_portfolio(p, weights) + 0.08*np.mean([score_map[g] for g in p])
+    current = objective(selected)
+    for _ in range(2):
+        improved = False
+        for pos in range(len(selected)):
+            for ix in rng.choice(len(shortlist), size=min(65, len(shortlist)), replace=False):
+                cand = shortlist[int(ix)]
+                if cand in selected and cand != selected[pos]:
+                    continue
+                trial = selected.copy()
+                trial[pos] = cand
+                val = objective(trial)
+                if val > current+1e-10:
+                    selected, current, improved = trial, val, True
+        if not improved:
             break
-        else:
-            print("Opção inválida.")
+    assert len(set(selected)) == n_games
+    return selected
 
-if __name__ == "__main__":
+
+def evaluate(portfolio, draw, prize=None, cost=None):
+    """Retorno por concurso; valores padrão são SIMULADOS, não prêmios reais."""
+    prize = prize or gen.PREMIO_VALORES
+    cost = gen.CUSTO_APOSTA if cost is None else cost
+    target = set(draw['dezenas'])
+    hits = [len(target.intersection(g)) for g in portfolio]
+    income = sum(prize.get(k, 0.0) for k in hits)
+    expense = len(portfolio)*cost
+    return hits, income, expense
+
+
+def make_portfolio(contests, cfg, seed=42, ai_weight=0.25, verbose=True):
+    optimizer, pool = create_pool(contests, cfg, seed=seed)
+    model = IndividualAI().fit(contests, min_history=min(150, max(30, len(contests)//4)))
+    probs = model.predict(contests)
+    scores = score_candidates(pool, probs, contests, ai_weight=ai_weight)
+    portfolio = select_portfolio(pool, scores, cfg['n_games'], seed=seed)
+    if verbose:
+        print('\n🧠 Ranking de probabilidades do modelo (não calibradas para prever sorteios):')
+        print(' '.join(f'{i+1:02d}:{probs[i]:.3f}' for i in np.argsort(-probs)))
+        print('\n🎟️ CARTEIRA FINAL')
+        for k, g in enumerate(portfolio, 1):
+            print(f'{k:02d}: ' + ' '.join(f'{d:02d}' for d in g))
+        gen.print_portfolio_metrics(portfolio, 'IAFACIL')
+        gen.audit_portfolio(portfolio, applied_criteria=cfg['use_criteria'])
+        output = BASE/'iafacil_jogos.csv'
+        with output.open('w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f, delimiter=';')
+            writer.writerow(['jogo']+[f'D{i:02d}' for i in range(1, 16)])
+            for i, g in enumerate(portfolio, 1):
+                writer.writerow([i, *g])
+        print('📁 Jogos salvos em:', output)
+    return portfolio
+
+
+def backtest(contests, cfg, steps=12, train_min=500, seed=42, ai_weight=0.25):
+    """Walk-forward: pool/modelo sempre treinados apenas no passado.
+
+    Baseline usa sorteio aleatório SEM reposição do mesmo pool filtrado.
+    Métrica é carteira de 15 dezenas, não Top20.
+    """
+    if len(contests) < train_min+steps:
+        raise ValueError('Histórico insuficiente para os passos solicitados')
+    rng = random.Random(seed)
+    real_hits, null_hits = [], []
+    real_income = null_income = cost_total = 0.0
+    results = []
+    for idx in range(len(contests)-steps, len(contests)):
+        hist = contests[:idx]
+        print(f'\n⏳ Walk-forward concurso {contests[idx]["concurso"]} ({idx-(len(contests)-steps)+1}/{steps})')
+        opt, pool = create_pool(hist, cfg, seed=seed+idx)
+        model = IndividualAI().fit(hist, min_history=min(150, max(30, len(hist)//4)))
+        probs = model.predict(hist)
+        scores = score_candidates(pool, probs, hist, ai_weight=ai_weight)
+        port = select_portfolio(pool, scores, cfg['n_games'], seed=seed+idx)
+        null = rng.sample(pool, cfg['n_games'])
+        h1, inc1, cost = evaluate(port, contests[idx])
+        h0, inc0, _ = evaluate(null, contests[idx])
+        real_hits.append(max(h1)); null_hits.append(max(h0))
+        real_income += inc1; null_income += inc0; cost_total += cost
+        results.append({'concurso':contests[idx]['concurso'], 'melhor_ia':max(h1),
+                        'melhor_aleatorio':max(h0), 'premio_ia_simulado':inc1,
+                        'premio_aleatorio_simulado':inc0, 'custo_simulado':cost})
+        print(f'IA: {max(h1)} | aleatório: {max(h0)} | prêmio simulado IA: R$ {inc1:.2f}')
+    delta = np.array(real_hits, dtype=float)-np.array(null_hits, dtype=float)
+    roi_real = 100*(real_income/cost_total-1)
+    roi_null = 100*(null_income/cost_total-1)
+    print('\n📊 WALK-FORWARD — MESMO POOL / MESMO ORÇAMENTO')
+    print(f'Melhor acerto médio IA: {np.mean(real_hits):.3f}')
+    print(f'Melhor acerto médio aleatório: {np.mean(null_hits):.3f}')
+    print(f'Diferença média: {delta.mean():+.3f}')
+    print(f'ROI IA SIMULADO: {roi_real:+.2f}% | ROI aleatório SIMULADO: {roi_null:+.2f}%')
+    print('⚠️ Um baseline aleatório e poucos concursos não comprovam vantagem estatística.')
+    out = BASE/'iafacil_backtest.csv'
+    with out.open('w', newline='', encoding='utf-8') as f:
+        w = csv.DictWriter(f, fieldnames=list(results[0]), delimiter=';')
+        w.writeheader(); w.writerows(results)
+    print('📁 Relatório:', out)
+    return results
+
+
+def placebo(contests, repeats=5, steps=8):
+    """Controle negativo temporal com novo treino; sem importar resultados futuros.
+    Testa IA individual contra aleatório em conjuntos de 20 dezenas.
+    Não substitui backtest da carteira de 15 dezenas.
+    """
+    if len(contests) < 250+steps:
+        raise ValueError('Histórico insuficiente')
+    def run(seq, seed):
+        model = IndividualAI(epochs=60).fit(seq[:-steps], min_history=150, stride=6, max_samples=400)
+        rng = np.random.default_rng(seed)
+        diffs = []
+        for idx in range(len(seq)-steps, len(seq)):
+            # Modelo congelado no começo do bloco: sem fuga do futuro.
+            p = model.predict(seq[:idx])
+            top20 = set((np.argsort(p)[-20:]+1).tolist())
+            random20 = set(rng.choice(np.arange(1, 26), 20, replace=False).tolist())
+            actual = set(seq[idx]['dezenas'])
+            diffs.append(len(top20 & actual)-len(random20 & actual))
+        return float(np.mean(diffs))
+    observed = run(contests, 2026)
+    rng = np.random.default_rng(91021)
+    null = []
+    for i in range(repeats):
+        seq = list(contests)
+        rng.shuffle(seq)
+        null.append(run(seq, 1000+i))
+    pval = (1+sum(x >= observed for x in null))/(repeats+1)
+    print(f'\n🧪 Placebo temporal (Top20, {repeats} embaralhamentos)')
+    print(f'Delta real: {observed:+.3f}; delta placebo médio: {np.mean(null):+.3f}')
+    print(f'p empírico unilateral: {pval:.4f}')
+    print('⚠️ Este teste não valida diretamente o score híbrido nem o ROI.')
+    return observed, null, pval
+
+
+def report(contests):
+    hot_cold(contests)
+    print('\n📐 RESUMO ESTRUTURAL (Lab v3.2)')
+    lab.StructuralAnalyzer(contests).print_report(window=50)
+    print('\n📏 LINHAS E COLUNAS (último concurso)')
+    print(lab.LineColumnAnalyzer(contests).feats[-1])
+    print('\n🔄 CICLOS')
+    for k, v in lab.CycleAnalyzer(contests).group_coverage_cycles().items():
+        print(f'{k}: ciclos={v["n_cycles"]}, média={v["mean"]}, faltantes={v["missing"]}')
+
+
+def main():
+    print('='*68)
+    print(f'🧠 IAFACIL {VERSION} | Gerador v49.9 + Lab v3.2 + IA')
+    print('='*68)
+    contests = read_contests()
+    print(f'Último concurso: {contests[-1]["concurso"]}')
+    while True:
+        print('\n1. Analisar quentes/frias, atrasos, estrutura, linhas/colunas')
+        print('2. Gerar carteira com IA + Joint')
+        print('3. Backtest cronológico (carteiras de 15 dezenas)')
+        print('4. Placebo temporal (diagnóstico IA Top20)')
+        print('5. Ranking de atrasos de trincas/quadras/quinas/senas')
+        print('0. Sair')
+        choice = input('Escolha: ').strip()
+        try:
+            if choice == '0':
+                break
+            elif choice == '1':
+                report(contests)
+            elif choice == '2':
+                cfg = ask_settings()
+                weight = float(input('Peso da IA entre 0 e 1 [0.25]: ').strip() or '0.25')
+                if not 0 <= weight <= 1:
+                    raise ValueError('Peso fora do intervalo')
+                print('⚠️ Peso de IA experimental; valide em backtest antes de usar.')
+                make_portfolio(contests, cfg, ai_weight=weight)
+            elif choice == '3':
+                cfg = ask_settings()
+                steps = ask_int('Concursos para backtest', 12, 2, 100)
+                weight = float(input('Peso IA [0.25]: ').strip() or '0.25')
+                if not 0 <= weight <= 1:
+                    raise ValueError('Peso inválido')
+                backtest(contests, cfg, steps=steps, ai_weight=weight)
+            elif choice == '4':
+                repeats = ask_int('Embaralhamentos', 5, 2, 100)
+                steps = ask_int('Concursos de teste', 8, 2, 100)
+                placebo(contests, repeats, steps)
+            elif choice == '5':
+                k = ask_int('Tamanho da combinação (3 a 6)', 3, 3, 6)
+                analyzer = lab.CombinationDelayAnalyzer(contests, k=k)
+                lab.print_delay_ranking(analyzer, contests, method='delay', top_n=15, min_count=3)
+            else:
+                print('Opção inválida')
+        except (ValueError, RuntimeError, FileNotFoundError, AssertionError) as exc:
+            print('❌', exc)
+        except KeyboardInterrupt:
+            print('\nOperação interrompida.')
+    print('Até a próxima!')
+
+
+if __name__ == '__main__':
     main()
