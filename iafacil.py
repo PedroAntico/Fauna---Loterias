@@ -1017,7 +1017,7 @@ def ia_calibration_report(contests, n_samples=200, train_min=500, seed=42):
         print('   🔍 Bem abaixo de random: investigar (pode ser overfit).')
 
     print(f'\n📊 Calibração por faixa de probabilidade:')
-    print(f'   {"faixa":>12} | {"n":>6} | {"pred_μ":>8} | {"obs_μ":>8} | {"erro":>+8}')
+    print(f'   {"faixa":>12} | {"n":>6} | {"pred_μ":>8} | {"obs_μ":>8} | {"erro":>8}')
     bins = [(0.0, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 1.0)]
     for lo, hi in bins:
         mask = (all_p >= lo) & (all_p < hi)
