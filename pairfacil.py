@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 PAIRFACIL — Gerador experimental de carteiras da Lotofácil
-Versão 1.0.0
+Versão 2.0.0
 
 Independente de facilv40.py. Não importa nem altera esse projeto.
 
@@ -63,7 +63,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 N_NUMBERS = 25
 N_DRAWN = 15
 N_PAIRS_PER_GAME = math.comb(15, 2)       # 105
@@ -519,6 +519,58 @@ def validation_score(metrics: dict) -> float:
 # Adaptive Pair + Triple + Simulation
 # ---------------------------------------------------------------------------
 
+
+def bootstrap_mean_ci(values: Sequence[float], seed: int = 1234,
+                       repetitions: int = 5000) -> Tuple[float, float]:
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        return (0.0, 0.0)
+    rng = np.random.default_rng(seed)
+    means = np.empty(repetitions, dtype=float)
+    for i in range(repetitions):
+        means[i] = rng.choice(arr, size=arr.size, replace=True).mean()
+    lo, hi = np.quantile(means, [0.025, 0.975])
+    return float(lo), float(hi)
+
+
+def paired_sign_permutation_pvalue(differences: Sequence[float], seed: int = 4321,
+                                   repetitions: int = 10000) -> float:
+    d = np.asarray(differences, dtype=float)
+    if d.size == 0:
+        return 1.0
+    observed = abs(float(d.mean()))
+    rng = np.random.default_rng(seed)
+    extreme, done = 0, 0
+    while done < repetitions:
+        n = min(500, repetitions - done)
+        signs = rng.choice(np.array([-1.0, 1.0]), size=(n, d.size))
+        extreme += int(np.sum(np.abs((signs * d).mean(axis=1)) >= observed))
+        done += n
+    return float((extreme + 1) / (repetitions + 1))
+
+
+def paired_comparison_report(a: Sequence[float], b: Sequence[float],
+                             seed: int = 1234) -> dict:
+    x, y = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+    if x.size == 0 or x.size != y.size:
+        raise ValueError("Teste pareado exige vetores não vazios de mesmo tamanho.")
+    diff = x - y
+    lo, hi = bootstrap_mean_ci(diff, seed)
+    return {
+        "pair_mean": float(x.mean()), "random_mean": float(y.mean()),
+        "mean_difference": float(diff.mean()), "ci95_difference": [lo, hi],
+        "permutation_p_two_sided": paired_sign_permutation_pvalue(diff, seed + 1),
+        "n_contests": int(x.size),
+    }
+
+
+def evaluate_portfolio_per_contest(portfolio: np.ndarray,
+                                   draws_matrix: np.ndarray) -> np.ndarray:
+    game_binary = np.zeros((len(portfolio), N_NUMBERS), dtype=np.int16)
+    game_binary[np.arange(len(portfolio))[:, None],
+                portfolio.astype(int) - 1] = 1
+    return (game_binary @ draws_matrix.astype(np.int16).T).max(axis=0).astype(float)
+
 @dataclass(frozen=True)
 class Weights:
     pair: float
@@ -543,8 +595,14 @@ class PairFacilGenerator:
         weights: Weights,
         n_games: int = 5,
         seed: int = 42,
+        diversity_weight: float = 0.10,
+        overlap_reference: float = 9.0,
     ):
         weights.validate()
+        if not 0.0 <= diversity_weight <= 0.50:
+            raise ValueError("diversity_weight deve estar entre 0 e 0.50.")
+        if not 0.0 <= overlap_reference <= 15.0:
+            raise ValueError("overlap_reference deve estar entre 0 e 15.")
         if len(pool) < n_games:
             raise ValueError("Universo candidato menor que o tamanho da carteira.")
         self.pool = pool
@@ -554,6 +612,8 @@ class PairFacilGenerator:
         self.weights = weights
         self.n_games = n_games
         self.seed = seed
+        self.diversity_weight = float(diversity_weight)
+        self.overlap_reference = float(overlap_reference)
 
     @staticmethod
     def _marginal_gain(counts: np.ndarray) -> np.ndarray:
@@ -603,6 +663,20 @@ class PairFacilGenerator:
                 self.weights.triple * triple_gain +
                 self.weights.simulation * sim_gain
             )
+
+            # Penalidade suave para sobreposição média acima de 9 dezenas.
+            # 9 é a sobreposição esperada entre dois jogos uniformes 15/25.
+            if selected and self.diversity_weight > 0:
+                chosen_games = self.pool[np.asarray(selected, dtype=int)]
+                overlap = (
+                    (self.pool[:, None, :] == chosen_games[None, :, :])
+                    .sum(axis=2).mean(axis=1)
+                )
+                penalty = np.maximum(0.0, overlap - self.overlap_reference) / max(
+                    1.0, 15.0 - self.overlap_reference
+                )
+                score -= self.diversity_weight * penalty
+
             score[~available] = -np.inf
 
             # Desempate aleatório minúsculo e determinístico pela seed.
@@ -643,31 +717,41 @@ def evaluate_random_baseline(
     pool: np.ndarray,
     n_games: int,
     draws_matrix: np.ndarray,
-    n_reps: int = 100,
+    n_reps: int = 500,
     seed: int = 123,
 ) -> dict:
+    if n_reps < 30:
+        raise ValueError("Use pelo menos 30 carteiras aleatórias.")
     rng = np.random.default_rng(seed)
-    rows = []
+    n_draws = draws_matrix.shape[0]
+    accum = {"mean_best_hits": np.zeros(n_draws, dtype=float)}
+    accum.update({f"p_at_least_{t}": np.zeros(n_draws, dtype=float)
+                  for t in range(11, 16)})
+    portfolio_rows = []
+    draw_t = draws_matrix.astype(np.int16).T
     for _ in range(n_reps):
         p = random_portfolio(pool, n_games, rng)
-        rows.append(evaluate_portfolio(p, draws_matrix))
-
-    keys = [
-        "mean_best_hits", "p_at_least_11", "p_at_least_12",
-        "p_at_least_13", "p_at_least_14", "p_at_least_15"
-    ]
-    summary = {}
-    for key in keys:
-        vals = np.asarray([r[key] for r in rows], dtype=float)
-        summary[key] = {
-            "mean": float(vals.mean()),
+        game_binary = np.zeros((len(p), N_NUMBERS), dtype=np.int16)
+        game_binary[np.arange(len(p))[:, None], p.astype(int) - 1] = 1
+        best = (game_binary @ draw_t).max(axis=0)
+        accum["mean_best_hits"] += best / n_reps
+        for t in range(11, 16):
+            accum[f"p_at_least_{t}"] += (best >= t) / n_reps
+        portfolio_rows.append({
+            "mean_best_hits": float(best.mean()),
+            **{f"p_at_least_{t}": float(np.mean(best >= t)) for t in range(11, 16)}
+        })
+    result = {}
+    for key, per_contest in accum.items():
+        vals = np.asarray([r[key] for r in portfolio_rows], dtype=float)
+        result[key] = {
+            "mean": float(per_contest.mean()),
             "sd_between_portfolios": float(vals.std(ddof=1)) if len(vals) > 1 else 0.0,
-            "min": float(vals.min()),
-            "max": float(vals.max()),
+            "min": float(vals.min()), "max": float(vals.max()),
+            "per_contest": per_contest.tolist(),
         }
-    summary["n_random_portfolios"] = n_reps
-    return summary
-
+    result["n_random_portfolios"] = int(n_reps)
+    return result
 
 def make_weight_grid(step: float = 0.25) -> List[Weights]:
     if not 0 < step <= 1:
@@ -721,65 +805,52 @@ def tune_weights(
     step: float = 0.25,
 ) -> Tuple[Weights, List[dict]]:
     grid = make_weight_grid(step)
+    n_folds = min(4, max(2, validation_draws.shape[0] // 25))
+    folds = [x for x in np.array_split(validation_draws, n_folds) if len(x)]
+    if len(folds) < 2:
+        raise ValueError("Validação curta demais para múltiplas janelas temporais.")
     results = []
-
-    print(f"\n🧪 BUSCA DE PESOS")
-    print(f"Combinações de pesos: {len(grid)}")
-    print(f"Carteira: {n_games} jogos | candidatos: {len(pool):,}")
-    print(f"Validação histórica: {len(validation_draws):,} concursos")
-
+    print(f"\\n🧪 CALIBRAÇÃO TEMPORAL: {len(grid)} pesos x {len(folds)} janelas")
     for i, w in enumerate(grid, start=1):
-        generator = PairFacilGenerator(
-            pool, pair_ids, triple_ids, sim_hits, w,
-            n_games=n_games, seed=seed + i
-        )
-        portfolio = generator.generate(verbose=False)
-        metrics = evaluate_portfolio(portfolio, validation_draws)
-        score = validation_score(metrics)
-        row = {
-            "pair_weight": w.pair,
-            "triple_weight": w.triple,
+        fold_rows = []
+        for fi, fold in enumerate(folds, start=1):
+            gen = PairFacilGenerator(
+                pool, pair_ids, triple_ids, sim_hits, w,
+                n_games=n_games, seed=seed + i * 100 + fi
+            )
+            portfolio = gen.generate(verbose=False)
+            m = evaluate_portfolio(portfolio, fold)
+            fold_rows.append({
+                "fold": fi, "n": int(len(fold)), "score": validation_score(m),
+                "mean_best_hits": m["mean_best_hits"],
+                **{f"p_at_least_{t}": m[f"p_at_least_{t}"] for t in range(11, 16)}
+            })
+        score_values = np.asarray([r["score"] for r in fold_rows])
+        total_n = sum(r["n"] for r in fold_rows)
+        aggregate = {}
+        for key in ["mean_best_hits"] + [f"p_at_least_{t}" for t in range(11, 16)]:
+            aggregate[key] = float(sum(r[key] * r["n"] for r in fold_rows) / total_n)
+        results.append({
+            "pair_weight": w.pair, "triple_weight": w.triple,
             "simulation_weight": w.simulation,
-            "validation_score": score,
-            "portfolio": portfolio.astype(int).tolist(),
-            "metrics": metrics,
-            "coverage": coverage_summary(portfolio),
-        }
-        results.append(row)
+            "validation_score": float(score_values.mean()),
+            "validation_score_sd": float(score_values.std(ddof=1)) if len(score_values) > 1 else 0.0,
+            "metrics": aggregate, "folds": fold_rows,
+        })
         print(
-            f"  {i:>3}/{len(grid)} "
-            f"P={w.pair:.2f} T={w.triple:.2f} S={w.simulation:.2f} "
-            f"| score={score:.6f} "
-            f"| P(11+)={metrics['p_at_least_11']:.4f} "
-            f"| média máx={metrics['mean_best_hits']:.4f}"
+            f"  {i:>3}/{len(grid)} P={w.pair:.2f} T={w.triple:.2f} "
+            f"S={w.simulation:.2f} | score={score_values.mean():.6f} "
+            f"±{score_values.std(ddof=1):.6f} | P(11+)={aggregate['p_at_least_11']:.4f}"
         )
-
-    results.sort(
-        key=lambda r: (
-            r["validation_score"],
-            r["metrics"]["mean_best_hits"],
-            r["coverage"]["distinct_pairs"],
-            r["coverage"]["distinct_triples"],
-        ),
-        reverse=True,
-    )
-    best = Weights(
-        results[0]["pair_weight"],
-        results[0]["triple_weight"],
-        results[0]["simulation_weight"],
-    )
-    print(
-        f"\n🏆 MELHOR NA VALIDAÇÃO: "
-        f"pares={best.pair:.2f}, ternos={best.triple:.2f}, "
-        f"simulação={best.simulation:.2f}"
-    )
-    print("A escolha foi feita apenas na validação; o teste final ainda não foi usado.")
+    results.sort(key=lambda r: (
+        r["validation_score"], -r["validation_score_sd"],
+        r["metrics"]["mean_best_hits"]
+    ), reverse=True)
+    best = Weights(results[0]["pair_weight"], results[0]["triple_weight"],
+                   results[0]["simulation_weight"])
+    print(f"\\n🏆 PESOS SELECIONADOS: P={best.pair:.2f} T={best.triple:.2f} S={best.simulation:.2f}")
+    print("Escolha baseada em várias janelas de validação; teste final permanece separado.")
     return best, results
-
-
-# ---------------------------------------------------------------------------
-# Relatórios
-# ---------------------------------------------------------------------------
 
 def print_metrics(title: str, metrics: dict) -> None:
     print(f"\n📊 {title}")
@@ -928,6 +999,23 @@ def run_generation(
             pool, n_games, test_mat, n_reps=n_random, seed=seed + 2000
         )
         compare_with_random(historical_metrics, baseline)
+        pair_best = evaluate_portfolio_per_contest(portfolio, test_mat)
+        paired = {}
+        for threshold in range(11, 16):
+            paired[f"p_at_least_{threshold}"] = paired_comparison_report(
+                (pair_best >= threshold).astype(float),
+                baseline[f"p_at_least_{threshold}"]["per_contest"],
+                seed + threshold
+            )
+        paired["mean_best_hits"] = paired_comparison_report(
+            pair_best, baseline["mean_best_hits"]["per_contest"], seed + 99
+        )
+        extra["paired_tests"] = paired
+        print("\\n📐 TESTES PAREADOS — diferença PairFacil menos aleatório")
+        for key, r in paired.items():
+            print(f"  {key}: Δ={r['mean_difference']:+.5f} "
+                  f"| IC95% [{r['ci95_difference'][0]:+.5f}, {r['ci95_difference'][1]:+.5f}] "
+                  f"| p={r['permutation_p_two_sided']:.5f}")
         extra["historical_test"] = historical_metrics
         extra["random_baseline"] = baseline
 
@@ -999,6 +1087,22 @@ def run_weight_calibration(
         pool, n_games, test_matrix, n_reps=n_random, seed=seed + 4000
     )
     compare_with_random(final_metrics, baseline)
+    final_best = evaluate_portfolio_per_contest(final_portfolio, test_matrix)
+    paired = {}
+    for threshold in range(11, 16):
+        paired[f"p_at_least_{threshold}"] = paired_comparison_report(
+            (final_best >= threshold).astype(float),
+            baseline[f"p_at_least_{threshold}"]["per_contest"],
+            seed + threshold
+        )
+    paired["mean_best_hits"] = paired_comparison_report(
+        final_best, baseline["mean_best_hits"]["per_contest"], seed + 99
+    )
+    print("\\n📐 TESTES PAREADOS — diferença PairFacil menos aleatório")
+    for key, r in paired.items():
+        print(f"  {key}: Δ={r['mean_difference']:+.5f} "
+              f"| IC95% [{r['ci95_difference'][0]:+.5f}, {r['ci95_difference'][1]:+.5f}] "
+              f"| p={r['permutation_p_two_sided']:.5f}")
 
     coverage = coverage_summary(final_portfolio)
     print_coverage(coverage)
@@ -1043,6 +1147,7 @@ def run_weight_calibration(
             "validation_best_metrics": grid_results[0]["metrics"],
             "test_metrics": final_metrics,
             "random_baseline_test": baseline,
+            "paired_tests": paired,
             "n_grid": len(grid_results),
             "chronological_split": {
                 "train_first": train[0].number,
@@ -1106,8 +1211,10 @@ def main() -> int:
     print("=" * 76)
     print(f"PAIRFACIL v{VERSION} — GERADOR ADAPTATIVO DE CARTEIRAS")
     print("=" * 76)
-    print("Pares adaptativos + ternos + simulação + calibração cronológica")
+    print("Pares adaptativos + ternos + simulação + diversidade + validação temporal")
     print("Sem promessa de previsão: cada combinação individual continua equiprovável.")
+    print("NOTA: com 1 jogo, qualquer combinação tem 105 pares e 455 ternos;")
+    print("cobertura de pares/ternos só diferencia carteiras com 2 ou mais jogos.")
 
     try:
         contests = load_contests(args.csv, verbose=True)
