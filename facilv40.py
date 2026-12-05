@@ -1006,7 +1006,7 @@ class JointPortfolioOptimizer:
                 f"Portfólio incompleto: "
                 f"{len(portfolio)}/{self.n_games}"  )
 
-                portfolio_keys = [tuple(sorted(g)) for g in portfolio]
+        portfolio_keys = [tuple(sorted(g)) for g in portfolio]
 
         if len(set(portfolio_keys)) != len(portfolio_keys):
             raise ValueError(
