@@ -392,25 +392,37 @@ def enumerate_outcomes_block(block_size: int = 50000):
 
 def evaluate_exhaustive(portfolio: Sequence[Sequence[int]],
                         block_size: int = 50000) -> dict:
-    """Avaliação exaustiva da carteira contra todos os 3.268.760 sorteios."""
+    """Avaliação correta: interseção de conjuntos via máscaras de 25 bits."""
     if not portfolio:
         raise ValueError("Carteira vazia.")
-    pm = np.asarray(portfolio, dtype=np.uint8)
+    portfolio_masks = np.asarray([game_to_mask(g) for g in portfolio], dtype=np.uint32)
+    # Lookup table para popcount de bytes: evita comparar dezenas por posição.
+    lut = np.asarray([int(i).bit_count() for i in range(256)], dtype=np.uint8)
     max_hist = np.zeros(16, dtype=np.int64)
     count_ge = np.zeros(16, dtype=np.int64)
     sum_games_ge = np.zeros(16, dtype=np.int64)
     processed = 0
+
     for draws in enumerate_outcomes_block(block_size):
-        # hits[draw, game] = interseção entre sorteio e jogo
-        hits = (draws[:, None, :, None] == pm[None, :, None, :]).any(axis=3).sum(axis=2)
+        draw_masks = np.zeros(len(draws), dtype=np.uint32)
+        for col in range(GAME_SIZE):
+            draw_masks |= (np.uint32(1) << (draws[:, col].astype(np.uint32) - 1))
+
+        intersections = np.bitwise_and(draw_masks[:, None], portfolio_masks[None, :])
+        b0 = (intersections & 255).astype(np.uint8)
+        b1 = ((intersections >> 8) & 255).astype(np.uint8)
+        b2 = ((intersections >> 16) & 255).astype(np.uint8)
+        b3 = ((intersections >> 24) & 255).astype(np.uint8)
+        hits = (lut[b0] + lut[b1] + lut[b2] + lut[b3]).astype(np.uint8)
+
         maxima = hits.max(axis=1)
         processed += len(draws)
-        for h in range(16):
-            max_hist[h] += np.count_nonzero(maxima == h)
+        max_hist += np.bincount(maxima, minlength=16)
         for threshold in range(11, 16):
             ge = hits >= threshold
             count_ge[threshold] += np.count_nonzero(ge.any(axis=1))
             sum_games_ge[threshold] += int(ge.sum())
+
     if processed != TOTAL_OUTCOMES:
         raise AssertionError(f"Universo incompleto: {processed} != {TOTAL_OUTCOMES}")
     probs = {str(k): count_ge[k] / TOTAL_OUTCOMES for k in range(11, 16)}
