@@ -1012,7 +1012,7 @@ class JointPortfolioOptimizer:
             raise ValueError(
                 "Portfólio contém jogos duplicados." )
 
-             if self.n_cand <= self.n_games:
+            if self.n_cand <= self.n_games:
             return portfolio
         sample_size = min(1500, self.n_cand)
         sample_idx = self.rng.sample(range(self.n_cand), sample_size)
