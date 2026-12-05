@@ -2861,27 +2861,54 @@ def run_pre_publication_tests(contests):
         except Exception as e:
             results.append(("pool_comum", False, str(e)[:60]))
 
-    # 10. Backtest REAL
-    if portfolios and len(contests) >= 20:
-        try:
-            sample_port = next(iter(portfolios.values()))
-            test_draws = contests[-20:]
-            bt = opt.backtest(sample_port, test_draws)
-            required = ['draws_with_win_rate', 'n_test', 'mean_hits',
-                        'roi', 'premio_total', 'custo_total']
-            ok_keys = all(k in bt for k in required)
-            ok_numeric = all(
-                isinstance(bt[k], (int, float)) and not np.isnan(bt[k])
-                for k in ['draws_with_win_rate', 'roi',
-                          'premio_total', 'custo_total'])
-            ok_n = bt.get('n_test') == 20
-            ok = ok_keys and ok_numeric and ok_n
-            results.append(("backtest_real", ok,
-                            f"n={bt.get('n_test')}, "
-                            f"rate={bt.get('draws_with_win_rate', 0):.3f}, "
-                            f"roi={bt.get('roi', 0):+.1f}%"))
-        except Exception as e:
-            results.append(("backtest_real", False, str(e)[:60]))
+            # 10. Backtest REAL
+        if portfolio and len(contests) >= 20:
+            try:
+                sample_port = next(iter(portfolio.values()))
+                test_draws = contests[-20:]
+                bt = opt.backtest(sample_port, test_draws)
+
+                required = [
+                    'draws_with_win_rate',
+                    'n_test',
+                    'n_success',
+                    'roi',
+                    'total_premio',
+                    'total_custo'
+                ]
+
+                ok_keys = all(k in bt for k in required)
+
+                ok_numeric = all(
+                    isinstance(bt[k], (int, float))
+                    and np.isfinite(bt[k])
+                    for k in [
+                        'draws_with_win_rate',
+                        'roi',
+                        'total_premio',
+                        'total_custo'
+                    ]
+                )
+
+                ok_n = bt.get('n_test') == 20
+
+                ok = ok_keys and ok_numeric and ok_n
+
+                results.append((
+                    "backtest_real",
+                    ok,
+                    f"n={bt.get('n_test')}, "
+                    f"ROI={bt.get('roi', 0):.2f}%, "
+                    f"prêmio=R${bt.get('total_premio', 0):.2f}, "
+                    f"custo=R${bt.get('total_custo', 0):.2f}"
+                ))
+
+            except Exception as e:
+                results.append((
+                    "backtest_real",
+                    False,
+                    str(e)[:60]
+                ))
 
     # 11. Filtro histórico não aceita jogos históricos
     if pool is not None and contests:
