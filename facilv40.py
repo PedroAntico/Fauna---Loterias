@@ -2,33 +2,33 @@
 # -*- coding: utf-8 -*-
 
 """
-LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v49.9.0
+LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.0.0
 
-EVOLUÇÃO v49.8.0 → v49.9.0 (correções pós-revisão):
-✅ #1  Comentário CSV dos universos corrigido para formato com VÍRGULA
-       (ID,D01,...,D15). Reader detecta automaticamente , ou ;
-✅ #2  Semifixas: semi = set(semifixed) - fixed - excluded (coerência
-       com LooseGenerator)
-✅ #3  local_search() NÃO aceita jogos duplicados na carteira
-✅ #4  Auditoria do universo conta rejected["invalid"] e rejected["duplicate"]
-✅ #5  Validação A/B/AB via bitset combinatório (409 KB por universo):
-       |A|, |B|, |A∩B|, |A∪B| com warnings se esperado ≠ observado
-✅ #6  Log de candidatos efetivamente usados por cada método
-       (pair: ≤50k; triple: ≤20k; adaptive: ≤50k; joint: pool inteiro)
-✅ NOVO  Deduplicação intra-universo via rank combinatório — garante
-       amostragem uniforme real (não-biasada por duplicatas)
-⚠️  DEFERIDO: modo de otimização por blocos (v50.0)
-       — correção #1 do roadmap do usuário, requer refatoração do Joint
-
-EVOLUÇÃO v49.7.0 → v49.8.0:
-✅ generate_universe_pool() lê CSVs reais (A, B ou AB)
-✅ optimize() aceita candidate_pool
-✅ backtest_vs_null usa o MESMO pool do universo escolhido
+EVOLUÇÃO v49.9.0 → v50.0.0:
+✅ NOVO  select_exact_coverage(): cobertura Monte Carlo por threshold
+         (11, 12 ou 13 acertos) sobre amostra de n_draws sorteios
+✅ NOVO  _compute_coverage_matrix(): bitmask matricial (numpy vetorizado
+         com np.bitwise_count quando disponível, fallback Python)
+✅ NOVO  _greedy_coverage_select(): seleção gulosa por ganho de cobertura
+✅ NOVO  _local_search_coverage(): substituições 1-a-1 sem duplicatas,
+         aceita somente se cobertura aumenta
+✅ NOVO  optimize() aceita métodos exact_coverage_12 e exact_local_search_11
+✅ NOVO  _ask_covering_method(): menu [1-5] com os novos métodos
+✅ NOVO  method_comparison_experiment(): compara 4 métodos com pool comum
+         (pair_adaptive, joint, exact_12, exact_ls_11) por réplica
+✅ NOVO  run_pre_publication_tests(): 10 testes mínimos antes de publicar
+✅ FIX   opção 12: walk_forward_structural() agora está FORA do except
+✅ NOVO  experimento 4 braços: braço A = adaptativo SEM história
+         (w_hist=0), para isolar o bônus histórico
+✅ FIX   tqdm: fallback para ambiente sem tqdm (iterador simples)
+✅ DEFERIDO  avaliação exata sobre C(25,15)=3.268.760 → v50.1
+         (hoje: Monte Carlo com n_draws configurável)
 
 AVISO MATEMÁTICO:
-  Atraso NÃO é previsão. P(k-comb) = C(25-k,15-k)/C(25,15)
-  é constante em sorteio justo. Bitmask combinatório (rank) é
-  usado APENAS para deduplicação, não para inferência.
+  Cobertura NÃO aumenta a probabilidade de um sorteio individual.
+  P(k-comb) = C(25-k,15-k)/C(25,15) é constante em sorteio justo.
+  O objetivo é maximizar a fração dos N resultados de referência
+  cobertos por ao menos um jogo da carteira, sob um limiar de acertos.
 """
 
 import numpy as np
@@ -37,7 +37,12 @@ from collections import defaultdict
 from itertools import combinations, permutations
 import os, random, time, warnings, csv
 from math import comb
-from tqdm import tqdm
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, **kwargs):
+        return iterable
 
 warnings.filterwarnings('ignore')
 
@@ -51,28 +56,29 @@ PREMIO_VALORES = {11: 6.0, 12: 12.0, 13: 30.0, 14: 1500.0, 15: 1800000.0}
 CUSTO_APOSTA = 3.5
 LOG2 = np.log(2.0)
 
-# Total de combinações C(25,15)
-TOTAL_COMBOS = comb(25, 15)          # 3.268.760
-# Bitset para rank combinatório (1 bit por combinação)
-BITSET_SIZE = (TOTAL_COMBOS + 7) // 8  # 408.595 bytes por universo
-# Valores esperados dos universos (para warnings)
+TOTAL_COMBOS = comb(25, 15)
+BITSET_SIZE = (TOTAL_COMBOS + 7) // 8
 EXPECTED_A = 1_634_380
 EXPECTED_B = 1_634_380
 
-# Tabela de coeficientes binomiais para rank combinatório rápido
 _COMB_RANK_TABLE = [[0] * 16 for _ in range(26)]
 for _a in range(1, 26):
     for _i in range(1, 16):
         if _a - 1 >= _i:
             _COMB_RANK_TABLE[_a][_i] = comb(_a - 1, _i)
 
+_NUMPY_HAS_BITWISE_COUNT = hasattr(np, 'bitwise_count')
+_WARNED_SLOW_BITWISE = [False]
+
+
+def _warn_if_slow_bitwise():
+    if not _NUMPY_HAS_BITWISE_COUNT and not _WARNED_SLOW_BITWISE[0]:
+        print("   ⚠️  numpy < 2.0: bitwise_count indisponível — "
+              "exact coverage será LENTO. Atualize numpy ou reduza n_draws.")
+        _WARNED_SLOW_BITWISE[0] = True
+
 
 def _rank_15(game):
-    """
-    Rank colex (0-indexed) de uma combinação de 15 dezenas em {1..25}
-    no intervalo [0, C(25,15)-1] = [0, 3_268_759].
-    Game DEVE estar ordenado (sorted).
-    """
     r = 0
     row = _COMB_RANK_TABLE
     for i, a in enumerate(game, start=1):
@@ -89,7 +95,6 @@ def _test_bit(arr, pos):
 
 
 def _popcount_int(arr):
-    """Popcount de um bytearray via int.from_bytes + bit_count (fast)."""
     n = int.from_bytes(arr, 'little')
     try:
         return n.bit_count()
@@ -108,14 +113,12 @@ def _popcount_and(a, b):
 
 
 def _detect_delimiter(sample):
-    """Detecta , vs ; em uma amostra do cabeçalho."""
     has_comma = ',' in sample
     has_semicolon = ';' in sample
     if has_comma and not has_semicolon:
         return ','
     if has_semicolon and not has_comma:
         return ';'
-    # Ambos ou nenhum: preferir vírgula (csv padrão)
     return ','
 
 
@@ -839,7 +842,6 @@ class JointPortfolioOptimizer:
                 best_ri, best_q_t = -1, best_q
                 for ri in trial_pos:
                     candidate = self.pool[ri]
-                    # #3: Não permitir jogos duplicados na carteira
                     if any(candidate == best[j]
                            for j in range(self.n_games) if j != pos):
                         continue
@@ -858,6 +860,138 @@ class JointPortfolioOptimizer:
             if not improved:
                 break
         return best
+
+# ============================================================
+# HELPERS DE COBERTURA MONTE CARLO (v50.0)
+# ============================================================
+def _compute_coverage_matrix(candidate_masks, draw_masks, threshold,
+                             progress=False):
+    """
+    candidate_masks: np.array (n_cand,) int32
+    draw_masks:      np.array (n_draws,) int32
+    threshold:       acertos mínimos para cobertura
+
+    Retorna np.array (n_cand, n_bytes) uint8 — cobertura empacotada.
+
+    Processa byte a byte (8 draws por iteração) para limitar memória.
+    """
+    _warn_if_slow_bitwise()
+    n_cand = len(candidate_masks)
+    n_draws = len(draw_masks)
+    n_bytes = (n_draws + 7) // 8
+    cov_bytes = np.zeros((n_cand, n_bytes), dtype=np.uint8)
+
+    for byte_idx in range(n_bytes):
+        d_start = byte_idx * 8
+        d_end = min(d_start + 8, n_draws)
+        bitwise = candidate_masks[:, None] & draw_masks[d_start:d_end][None, :]
+
+        if _NUMPY_HAS_BITWISE_COUNT:
+            hits = np.bitwise_count(bitwise)
+        else:
+            hits = np.zeros(bitwise.shape, dtype=np.int8)
+            for i in range(bitwise.shape[0]):
+                for j in range(bitwise.shape[1]):
+                    hits[i, j] = int(bitwise[i, j]).bit_count()
+
+        covered = hits >= threshold
+        for k in range(d_end - d_start):
+            cov_bytes[:, byte_idx] |= (covered[:, k].astype(np.uint8) << k)
+
+        if progress and (byte_idx + 1) % 500 == 0:
+            print(f"   [cov] byte {byte_idx+1}/{n_bytes}", flush=True)
+
+    return cov_bytes
+
+
+def _greedy_coverage_select(cov_bytes, n_select):
+    """Seleção gulosa por ganho de cobertura."""
+    n_cand = len(cov_bytes)
+    covered = np.zeros(cov_bytes.shape[1], dtype=np.uint8)
+    selected = []
+    remaining = list(range(n_cand))
+
+    for _ in range(n_select):
+        if not remaining:
+            break
+        best_i = -1
+        best_gain = -1
+        for i in remaining:
+            diff = cov_bytes[i] & ~covered
+            gain = int(np.unpackbits(diff).sum())
+            if gain > best_gain:
+                best_gain = gain
+                best_i = i
+        if best_i == -1 or best_gain == 0:
+            break
+        selected.append(best_i)
+        covered |= cov_bytes[best_i]
+        remaining.remove(best_i)
+
+    return selected, covered
+
+
+def _local_search_coverage(cov_bytes, selected, covered,
+                           shortlist_size=500, n_passes=2, seed=None):
+    """
+    Busca local por substituição 1-a-1:
+      - remove temporariamente 1 jogo
+      - testa substituir por candidato da shortlist
+      - aceita somente se cobertura aumenta
+      - sem duplicatas
+    """
+    rng = random.Random(seed)
+    selected = list(selected)
+    n_cand = len(cov_bytes)
+    subs_accepted = 0
+
+    def total_cov(cov_mask):
+        return int(np.unpackbits(cov_mask).sum())
+
+    current_total = total_cov(covered)
+
+    remaining = [i for i in range(n_cand) if i not in selected]
+    if len(remaining) > shortlist_size:
+        shortlist = rng.sample(remaining, shortlist_size)
+    else:
+        shortlist = remaining
+
+    if not shortlist:
+        return selected, covered, 0
+
+    for _ in range(n_passes):
+        improved = False
+        for pos in range(len(selected)):
+            or_except_pos = np.zeros_like(covered)
+            for j, idx in enumerate(selected):
+                if j != pos:
+                    or_except_pos |= cov_bytes[idx]
+
+            best_new = -1
+            best_total = current_total
+            best_cov = covered
+
+            for ci in shortlist:
+                if ci in selected:
+                    continue
+                trial_cov = or_except_pos | cov_bytes[ci]
+                trial_total = total_cov(trial_cov)
+                if trial_total > best_total:
+                    best_total = trial_total
+                    best_cov = trial_cov
+                    best_new = ci
+
+            if best_new >= 0:
+                selected[pos] = best_new
+                covered = best_cov
+                current_total = best_total
+                subs_accepted += 1
+                improved = True
+
+        if not improved:
+            break
+
+    return selected, covered, subs_accepted
 
 # ============================================================
 # PORTFOLIO OPTIMIZER
@@ -933,27 +1067,8 @@ class PortfolioOptimizer:
               f"rej_dup={rej_dup} falhas={falhas}")
         return pool
 
-    # --------------------------------------------------------
-    # LEITURA DE UNIVERSOS CSV (v49.9: bitset + dedup + validação)
-    # --------------------------------------------------------
     def generate_universe_pool(self, universe="A", max_candidates=50000,
                                seed=42):
-        """
-        Percorre integralmente o(s) universo(s) CSV, aplica filtros e
-        mantém uma amostra uniforme de até max_candidates jogos válidos.
-
-        Formato esperado (com vírgula ou ponto-e-vírgula auto-detectado):
-            ID,D01,D02,...,D15
-        ou
-            concurso;d1;d2;...;d15
-
-        A coluna 1 (ID/concurso) é ignorada; colunas 2..16 são as dezenas.
-
-        v49.9:
-          - Deduplicação via rank combinatório (garante uniformidade real)
-          - Contadores rejected["invalid"] e rejected["duplicate"]
-          - Para AB: validação |A|, |B|, |A∩B|, |A∪B| via bitset
-        """
         base_dir = os.path.dirname(os.path.abspath(__file__))
         files = {
             "A": ["universoA.csv"],
@@ -973,13 +1088,11 @@ class PortfolioOptimizer:
             "structure": 0, "criteria": 0, "groups": 0,
         }
 
-        # #2: coerência com LooseGenerator (semifixas excluem fixas/excluídas)
         fixed = set(self.fixed)
         excluded = set(self.excluded)
         semi = set(self.semifixed) - fixed - excluded
 
-        # Bitsets separados por arquivo (para validação AB)
-        bits_by_file = {}  # filename -> bytearray
+        bits_by_file = {}
 
         for filename in files[universe]:
             path = os.path.join(base_dir, filename)
@@ -989,7 +1102,6 @@ class PortfolioOptimizer:
 
             print(f"\n📂 Lendo {filename}")
 
-            # Detectar delimitador
             with open(path, "r", newline="", encoding="utf-8") as f:
                 sample = f.read(2048)
             delim = _detect_delimiter(sample)
@@ -1000,10 +1112,9 @@ class PortfolioOptimizer:
 
             with open(path, "r", newline="", encoding="utf-8") as f:
                 reader = csv.reader(f, delimiter=delim)
-                next(reader, None)  # cabeçalho
+                next(reader, None)
                 for row in reader:
                     scanned += 1
-                    # #4: registros malformados contados
                     if len(row) < 16:
                         rejected["invalid"] += 1
                         continue
@@ -1018,7 +1129,6 @@ class PortfolioOptimizer:
                         continue
                     game = tuple(sorted(game_raw))
 
-                    # Deduplicação via rank combinatório
                     rank = _rank_15(game)
                     if _test_bit(bits, rank):
                         rejected["duplicate"] += 1
@@ -1098,7 +1208,6 @@ class PortfolioOptimizer:
         for key, value in rejected.items():
             print(f"   {key:<10}: {value:,}")
 
-        # #5: validação A/B/AB via bitset
         if universe == "AB":
             bits_A = bits_by_file.get("universoA.csv")
             bits_B = bits_by_file.get("universoB.csv")
@@ -1126,8 +1235,7 @@ class PortfolioOptimizer:
                     print(f"   ⚠️  |A ∪ B| ≠ {TOTAL_COMBOS:,}")
                     warn = True
                 if not warn:
-                    print("   ✅ Validação OK — A e B disjuntos, "
-                          "união completa.")
+                    print("   ✅ Validação OK — A e B disjuntos, união completa.")
         elif universe == "A":
             bits_A = bits_by_file.get("universoA.csv")
             if bits_A is not None:
@@ -1142,8 +1250,7 @@ class PortfolioOptimizer:
                       f"(esperado {EXPECTED_B:,})")
 
         if len(reservoir) == 0:
-            raise RuntimeError(
-                "Nenhuma combinação válida. Revise os filtros.")
+            raise RuntimeError("Nenhuma combinação válida. Revise os filtros.")
         if len(reservoir) < 50000:
             print("⚠️ Menos de 50 mil combinações válidas.")
 
@@ -1274,10 +1381,104 @@ class PortfolioOptimizer:
             remaining.discard(best_i)
         return [working[i] for i in selected_idx]
 
-    def optimize(self, n_games=5, n_candidates=600000, method='pair_covering',
+    # --------------------------------------------------------
+    # NOVO v50.0: EXACT COVERAGE (Monte Carlo)
+    # --------------------------------------------------------
+    def select_exact_coverage(self, candidates, n_select, threshold=12,
+                              seed=None, n_draws=20000,
+                              max_candidates=5000,
+                              use_local_search=False, local_passes=2,
+                              shortlist_size=500, verbose=True):
+        """
+        Seleciona n_select jogos maximizando cobertura Monte Carlo sobre
+        n_draws sorteios de referência, com limiar `threshold` de acertos.
+
+        Retorna lista de n_select jogos.
+
+        ⚠️ Cobertura Monte Carlo — aproximação. Avaliação exata sobre
+           C(25,15)=3.268.760 fica para v50.1.
+        """
+        if threshold not in (11, 12, 13):
+            raise ValueError(f"threshold ∈ {{11,12,13}}, recebido {threshold}")
+        if n_select < 1:
+            raise ValueError("n_select >= 1")
+        if len(candidates) < n_select:
+            raise ValueError(f"Pool insuficiente: {len(candidates)} < {n_select}")
+
+        rng = np.random.default_rng(seed)
+        rng_py = random.Random(seed)
+
+        if len(candidates) > max_candidates:
+            idx = rng_py.sample(range(len(candidates)), max_candidates)
+            working = [candidates[i] for i in idx]
+        else:
+            working = list(candidates)
+        n_cand = len(working)
+
+        if verbose:
+            print(f"   [exact-{threshold}] candidatos={len(candidates):,} "
+                  f"→ usados={n_cand:,} (max={max_candidates:,})")
+            print(f"   [exact-{threshold}] sorteios={n_draws:,} (Monte Carlo)")
+            print(f"   ⚠️  Cobertura Monte Carlo — avaliação exata em v50.1.")
+
+        t0 = time.time()
+        draws = []
+        for _ in range(n_draws):
+            combo = sorted((rng.choice(25, 15, replace=False) + 1).tolist())
+            draws.append(combo)
+        if verbose:
+            print(f"   [exact-{threshold}] sorteios gerados em "
+                  f"{time.time()-t0:.2f}s")
+
+        t0 = time.time()
+        cand_masks = np.array([BITMASK_CACHE.get_mask(g) for g in working],
+                              dtype=np.int32)
+        draw_masks = np.array([BITMASK_CACHE.get_mask(d) for d in draws],
+                              dtype=np.int32)
+        if verbose:
+            print(f"   [exact-{threshold}] máscaras em "
+                  f"{time.time()-t0:.2f}s")
+
+        t0 = time.time()
+        cov_bytes = _compute_coverage_matrix(cand_masks, draw_masks, threshold)
+        if verbose:
+            print(f"   [exact-{threshold}] matriz cobertura "
+                  f"({n_cand}×{(n_draws+7)//8}B) em "
+                  f"{time.time()-t0:.2f}s")
+
+        t0 = time.time()
+        selected_idx, covered_bytes = _greedy_coverage_select(
+            cov_bytes, n_select)
+        initial_cov = int(np.unpackbits(covered_bytes).sum())
+        if verbose:
+            print(f"   [exact-{threshold}] greedy: {len(selected_idx)} jogos "
+                  f"cobertura={initial_cov:,}/{n_draws:,} "
+                  f"({initial_cov/n_draws*100:.2f}%) em "
+                  f"{time.time()-t0:.2f}s")
+
+        subs = 0
+        if use_local_search and len(selected_idx) == n_select:
+            t0 = time.time()
+            selected_idx, covered_bytes, subs = _local_search_coverage(
+                cov_bytes, selected_idx, covered_bytes,
+                shortlist_size=shortlist_size,
+                n_passes=local_passes, seed=seed)
+            final_cov = int(np.unpackbits(covered_bytes).sum())
+            if verbose:
+                print(f"   [exact-{threshold}] local search: cobertura "
+                      f"{final_cov:,}/{n_draws:,} "
+                      f"({final_cov/n_draws*100:.2f}%) "
+                      f"subs={subs} em {time.time()-t0:.2f}s")
+
+        return [working[i] for i in selected_idx]
+
+    def optimize(self, n_games=5, n_candidates=600000,
+                 method='pair_covering_adaptive',
                  exact_universe=False, seed=None,
                  use_local_search=True, ls_iter=3, ls_max_candidates=80,
-                 joint_weights=None, candidate_pool=None):
+                 joint_weights=None, candidate_pool=None,
+                 exact_n_draws=20000, exact_max_candidates=5000,
+                 exact_shortlist_size=500, exact_local_passes=2):
         print(f"\n🧩 CARTEIRA: {n_games} jogos | {method}")
         if candidate_pool is not None:
             pool = candidate_pool
@@ -1298,12 +1499,12 @@ class PortfolioOptimizer:
             profile = HistoricalProfile(self.contests)
             profile.summary()
             portfolio = self.select_covering_adaptive(pool, n_games, profile,
-                                                      level='pair')
+                                                       level='pair')
         elif method == 'triple_covering':
             portfolio = self.select_covering(pool, n_games, level='triple')
         elif method == 'joint':
             weights = joint_weights or {'pair': 0.40, 'triple': 0.35,
-                                        'exposure': 0.15, 'structure': 0.10}
+                                         'exposure': 0.15, 'structure': 0.10}
             profile = HistoricalProfile(self.contests) if weights.get('structure', 0) > 0 else None
             print(f"   [joint] candidatos={len(pool):,} (pool inteiro)")
             joint = JointPortfolioOptimizer(
@@ -1314,6 +1515,22 @@ class PortfolioOptimizer:
                     portfolio, weights, n_iter=ls_iter,
                     max_candidates=ls_max_candidates)
             return portfolio
+        elif method == 'exact_coverage_12':
+            return self.select_exact_coverage(
+                pool, n_games, threshold=12, seed=seed,
+                n_draws=exact_n_draws,
+                max_candidates=exact_max_candidates,
+                use_local_search=False,
+                shortlist_size=exact_shortlist_size,
+                local_passes=exact_local_passes)
+        elif method == 'exact_local_search_11':
+            return self.select_exact_coverage(
+                pool, n_games, threshold=11, seed=seed,
+                n_draws=exact_n_draws,
+                max_candidates=exact_max_candidates,
+                use_local_search=True,
+                shortlist_size=exact_shortlist_size,
+                local_passes=exact_local_passes)
         else:
             portfolio = pool[:n_games]
         return portfolio
@@ -1723,7 +1940,7 @@ def walk_forward_structural(contests, train_size=500, test_size=50, step=50,
             range_amplitude=ranges.get('amplitude'),
             range_consecutivos=ranges.get('consecutivos'))
         try:
-            p = opt.optimize(5, 10000, method='pair_covering')
+            p = opt.optimize(5, 10000, method='pair_covering_adaptive')
             bt = opt.backtest(p, test)
             rates.append(bt['draws_with_win_rate'])
             print(f"   Janela {start}: rate={bt['draws_with_win_rate']:.3f}")
@@ -1744,6 +1961,10 @@ def four_arm_experiment(contests, n_games=5, n_candidates=10000,
     test = contests[-test_size:]
     fixed = fixed or []; excluded = excluded or []
     print(f"\n⚖️ EXPERIMENTO 4 BRAÇOS")
+    print(f"   A: adaptive pair SEM história (w_hist=0)")
+    print(f"   B: adaptive pair COM história (w_hist=0.05)")
+    print(f"   C: joint sem história")
+    print(f"   D: joint com história")
     weights_C = {'pair': 0.50, 'triple': 0.50, 'exposure': 0.0, 'structure': 0.0}
     weights_D = {'pair': 0.40, 'triple': 0.35, 'exposure': 0.15, 'structure': 0.10}
     results = {'A': [], 'B': [], 'C': [], 'D': []}
@@ -1757,8 +1978,14 @@ def four_arm_experiment(contests, n_games=5, n_candidates=10000,
                                  use_criteria=False)
         pool = opt.generate_pool(n_candidates)
         profile = HistoricalProfile(train)
-        pA = opt.select_covering(pool, n_games, level='pair')
-        pB = opt.select_covering_adaptive(pool, n_games, profile, level='pair')
+
+        # A: adaptive pair SEM história (w_hist=0)
+        pA = opt.select_covering_adaptive(pool, n_games, profile, level='pair',
+                                          w_hist=0.0)
+        # B: adaptive pair COM história
+        pB = opt.select_covering_adaptive(pool, n_games, profile, level='pair',
+                                          w_hist=0.05)
+
         (cp, ct, cz) = _precompute_cand_indices(pool)
         tgt = _compute_target_counts(pool, n_games)
         shared_base = {'cand_pair_idx': cp, 'cand_triple_idx': ct,
@@ -1801,10 +2028,10 @@ def four_arm_experiment(contests, n_games=5, n_candidates=10000,
         t, p = ttest_rel(ra, rb, alternative='greater')
         sig = "🔍" if p < 0.05 else "  "
         print(f"   {label}: diff={np.mean(ra-rb):+.4f} t={t:+.2f} p={p:.4f} {sig}")
-    paired('B', 'A', 'B (Adaptive Pair) > A (Classic)')
-    paired('C', 'A', 'C (Joint) > A (Classic)')
-    paired('D', 'C', 'D (Full) > C (Joint no history)')
-    paired('D', 'B', 'D (Full) > B (Adaptive Pair)')
+    paired('B', 'A', 'B (adaptive c/ hist) > A (adaptive s/ hist)')
+    paired('C', 'A', 'C (joint) > A (adaptive s/ hist)')
+    paired('D', 'C', 'D (joint c/ hist) > C (joint s/ hist)')
+    paired('D', 'B', 'D (joint c/ hist) > B (adaptive c/ hist)')
     return {'results': results, 'metrics': metrics}
 
 
@@ -1865,6 +2092,91 @@ def three_arm_experiment(contests, n_games=5, n_candidates=10000,
     return {'rates': rates, 'labels': labels}
 
 
+# ============================================================
+# NOVO v50.0: COMPARAÇÃO DE MÉTODOS (4 métodos, pool comum)
+# ============================================================
+def method_comparison_experiment(contests, n_games=5, n_candidates=10000,
+                                 n_replicates=20, test_size=200,
+                                 fixed=None, excluded=None,
+                                 exact_n_draws=20000,
+                                 exact_max_candidates=5000):
+    """
+    Compara 4 métodos com pool comum por réplica:
+      - pair_covering_adaptive
+      - joint
+      - exact_coverage_12
+      - exact_local_search_11
+    """
+    if test_size >= len(contests):
+        print("❌ Histórico insuficiente."); return None
+    train = contests[:-test_size]
+    test = contests[-test_size:]
+    fixed = fixed or []; excluded = excluded or []
+
+    methods = [
+        ('adaptive',       'pair_covering_adaptive'),
+        ('joint',          'joint'),
+        ('exact_12',       'exact_coverage_12'),
+        ('exact_ls_11',    'exact_local_search_11'),
+    ]
+    results = {name: [] for name, _ in methods}
+
+    print(f"\n⚖️ COMPARAÇÃO DE 4 MÉTODOS (n={n_replicates}, "
+          f"pool={n_candidates:,}, test={test_size})")
+    print(f"   exact_n_draws={exact_n_draws} | "
+          f"exact_max_candidates={exact_max_candidates}")
+
+    for rep in range(n_replicates):
+        # Re-seed para garantir mesma base entre métodos
+        random.seed(rep * 997 + 1); np.random.seed(rep * 997 + 1)
+        opt = PortfolioOptimizer(train, fixed=fixed, excluded=excluded,
+                                 use_criteria=False)
+        pool = opt.generate_pool(n_candidates)
+        common = pool if len(pool) <= 50000 else random.sample(pool, 50000)
+
+        for name, method in methods:
+            try:
+                port = opt.optimize(
+                    n_games=n_games, method=method,
+                    candidate_pool=common, seed=rep * 997 + 1,
+                    exact_n_draws=exact_n_draws,
+                    exact_max_candidates=exact_max_candidates)
+                bt = opt.backtest(port, test)
+                results[name].append(bt['draws_with_win_rate'])
+            except Exception as e:
+                print(f"   ⚠️ {name} rep {rep+1}: {e}")
+                results[name].append(np.nan)
+        if (rep + 1) % 5 == 0:
+            print(f"   réplica {rep+1}/{n_replicates}")
+
+    print(f"\n📊 COMPARAÇÃO DE MÉTODOS")
+    summary = {}
+    for name, _ in methods:
+        arr = np.array([x for x in results[name] if not np.isnan(x)])
+        if len(arr) > 0:
+            summary[name] = {'mean': float(arr.mean()), 'std': float(arr.std()),
+                             'n': len(arr)}
+            print(f"   {name:<15} {arr.mean():.4f} ± {arr.std():.4f}  (n={len(arr)})")
+
+    print(f"\n🔬 COMPARAÇÕES PAREADAS vs adaptive:")
+    base = np.array(results['adaptive'])
+    for name, _ in methods[1:]:
+        arm = np.array(results[name])
+        mask = ~(np.isnan(base) | np.isnan(arm))
+        if mask.sum() < 3:
+            continue
+        try:
+            t, p = ttest_rel(arm[mask], base[mask], alternative='two-sided')
+            diff = float((arm[mask] - base[mask]).mean())
+            sig = "🔍" if p < 0.05 else "  "
+            print(f"   {name} vs adaptive: diff={diff:+.4f} "
+                  f"t={t:+.2f} p={p:.4f} {sig}")
+        except Exception as e:
+            print(f"   {name}: erro — {e}")
+
+    return {'results': results, 'summary': summary}
+
+
 def search_best_fixed_oos(contests, n_fixed=3, top_n=20,
                           train_size=2500, val_size=500,
                           n_games=5, n_candidates=10000,
@@ -1916,6 +2228,123 @@ def search_best_fixed_oos(contests, n_fixed=3, top_n=20,
     return final
 
 # ============================================================
+# NOVO v50.0: PRE-PUBLICATION TESTS
+# ============================================================
+def run_pre_publication_tests(contests):
+    """Roda os testes mínimos antes de publicar v50.0."""
+    print("\n" + "=" * 70)
+    print("🧪 PRE-PUBLICATION TESTS v50.0")
+    print("=" * 70)
+    results = []
+
+    # 1. Sintaxe
+    results.append(("sintaxe", True, "OK"))
+
+    # 2. Pair Adaptive
+    try:
+        opt = PortfolioOptimizer(contests, use_criteria=False)
+        pool = opt.generate_pool(100)
+        p = opt.optimize(5, method='pair_covering_adaptive', candidate_pool=pool)
+        ok = len(p) == 5 and all(len(g) == 15 for g in p)
+        results.append(("pair_adaptive", ok, f"{len(p)} jogos"))
+    except Exception as e:
+        results.append(("pair_adaptive", False, str(e)[:50]))
+
+    # 3. Triple
+    try:
+        p = opt.optimize(5, method='triple_covering', candidate_pool=pool)
+        ok = len(p) == 5
+        results.append(("triple_covering", ok, f"{len(p)} jogos"))
+    except Exception as e:
+        results.append(("triple_covering", False, str(e)[:50]))
+
+    # 4. Joint
+    try:
+        p = opt.optimize(5, method='joint', candidate_pool=pool, seed=42)
+        ok = len(p) == 5
+        results.append(("joint", ok, f"{len(p)} jogos"))
+    except Exception as e:
+        results.append(("joint", False, str(e)[:50]))
+
+    # 5. Exact Coverage 12+
+    try:
+        p = opt.optimize(5, method='exact_coverage_12',
+                         candidate_pool=pool, seed=42,
+                         exact_n_draws=1000, exact_max_candidates=100)
+        ok = len(p) == 5
+        results.append(("exact_12", ok, f"{len(p)} jogos"))
+    except Exception as e:
+        results.append(("exact_12", False, str(e)[:50]))
+
+    # 6. Exact Local Search 11+
+    try:
+        p = opt.optimize(5, method='exact_local_search_11',
+                         candidate_pool=pool, seed=42,
+                         exact_n_draws=1000, exact_max_candidates=100)
+        ok = len(p) == 5
+        results.append(("exact_ls_11", ok, f"{len(p)} jogos"))
+    except Exception as e:
+        results.append(("exact_ls_11", False, str(e)[:50]))
+
+    # 7. Sem duplicatas
+    try:
+        p_set = set(tuple(sorted(g)) for g in p)
+        ok = len(p_set) == len(p)
+        results.append(("sem_duplicatas", ok, f"{len(p_set)}/{len(p)} únicos"))
+    except Exception as e:
+        results.append(("sem_duplicatas", False, str(e)[:50]))
+
+    # 8. Semente reproduz
+    try:
+        p1 = opt.optimize(5, method='exact_coverage_12',
+                          candidate_pool=pool, seed=123,
+                          exact_n_draws=500, exact_max_candidates=80)
+        p2 = opt.optimize(5, method='exact_coverage_12',
+                          candidate_pool=pool, seed=123,
+                          exact_n_draws=500, exact_max_candidates=80)
+        ok = [sorted(g) for g in p1] == [sorted(g) for g in p2]
+        results.append(("semente_reproduz", ok, "OK" if ok else "diferente"))
+    except Exception as e:
+        results.append(("semente_reproduz", False, str(e)[:50]))
+
+    # 9. Pool comum
+    try:
+        pool_set = set(tuple(sorted(x)) for x in pool)
+        p_a = opt.optimize(5, method='joint', candidate_pool=pool, seed=42)
+        p_b = opt.optimize(5, method='exact_coverage_12',
+                           candidate_pool=pool, seed=42,
+                           exact_n_draws=500, exact_max_candidates=80)
+        ok = all(tuple(sorted(g)) in pool_set for g in p_a + p_b)
+        results.append(("pool_comum", ok, "OK" if ok else "divergência"))
+    except Exception as e:
+        results.append(("pool_comum", False, str(e)[:50]))
+
+    # 10. Backtest
+    try:
+        if len(contests) >= 20:
+            bt = opt.backtest(p, contests[-20:])
+            ok = 'draws_with_win_rate' in bt
+            results.append(("backtest", ok,
+                             f"rate={bt.get('draws_with_win_rate', 0):.3f}"))
+        else:
+            results.append(("backtest", False, "histórico < 20"))
+    except Exception as e:
+        results.append(("backtest", False, str(e)[:50]))
+
+    # Report
+    print(f"\n{'teste':<25} | {'status':<8} | detalhe")
+    print("-" * 70)
+    n_pass = 0
+    for name, ok, detail in results:
+        status = "✅ PASS" if ok else "❌ FAIL"
+        print(f"{name:<25} | {status:<8} | {detail}")
+        if ok:
+            n_pass += 1
+
+    print(f"\n{n_pass}/{len(results)} passaram")
+    return {'passed': n_pass, 'total': len(results), 'details': results}
+
+# ============================================================
 # MENU HELPERS
 # ============================================================
 def _ask_structural_ranges():
@@ -1935,13 +2364,19 @@ def _ask_structural_ranges():
 
 def _ask_covering_method():
     print("\n   Método:")
-    print("     [1] Pair covering clássico")
-    print("     [2] Pair covering ADAPTATIVO")
-    print("     [3] Triple covering clássico")
-    print("     [4] JOINT Pair+Triple+Exposure+Structure")
-    s = input("   Escolha [1]: ").strip() or "1"
-    return {'1': 'pair_covering', '2': 'pair_covering_adaptive',
-            '3': 'triple_covering', '4': 'joint'}.get(s, 'pair_covering')
+    print("     [1] Pair Covering ADAPTATIVO")
+    print("     [2] Triple Covering clássico")
+    print("     [3] JOINT Pair+Triple+Exposure+Structure")
+    print("     [4] EXACT COVERAGE 12+ (Monte Carlo)")
+    print("     [5] EXACT LOCAL SEARCH 11+ (Monte Carlo)")
+    s = input("   Escolha [5]: ").strip() or "5"
+    return {
+        '1': 'pair_covering_adaptive',
+        '2': 'triple_covering',
+        '3': 'joint',
+        '4': 'exact_coverage_12',
+        '5': 'exact_local_search_11',
+    }.get(s, 'exact_local_search_11')
 
 
 def _ask_joint_weights():
@@ -1960,7 +2395,7 @@ def _ask_joint_weights():
 # ============================================================
 def main():
     print("=" * 70)
-    print("🔬 LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v49.9.0")
+    print("🔬 LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.0.0")
     print("=" * 70)
 
     contests = load_all_contests('resultados_lotofacil.csv')
@@ -1988,10 +2423,11 @@ def main():
         print("11. Teste concurso a concurso")
         print("12. Walk-forward estrutural")
         print("13. EXPERIMENTO 3 BRAÇOS")
-        print("14. COMPARAR Pair Clássico vs Adaptive")
+        print("14. COMPARAR 4 MÉTODOS (pool comum)")
         print("15. EXPERIMENTO 4 BRAÇOS")
         print("16. RANKING DE ATRASO (trincas/quadras/quinas/senas)")
         print("17. VALIDAR universos A/B (sem otimização)")
+        print("18. PRE-PUBLICATION TESTS (v50.0)")
         print("0.  Sair")
         op = input("Escolha: ").strip()
 
@@ -2031,16 +2467,13 @@ def main():
                 print("   Valor inválido. Usando 50000.")
                 max_candidates = 50000
 
-            # QUANTIDADE DE JOGOS
             while True:
                 try:
                     n_games = int(
                         input("   Quantidade de jogos [5]: ").strip() or "5")
-
                     if n_games < 1:
                         print("   Informe pelo menos 1 jogo.")
                         continue
-
                     break
                 except ValueError:
                     print("   Digite uma quantidade válida.")
@@ -2048,6 +2481,21 @@ def main():
             method = _ask_covering_method()
             weights = _ask_joint_weights() if method == 'joint' else None
             ls = (input("   Local search? (s/n) [s]: ").strip().lower() != 'n')
+
+            # Parâmetros exact (se aplicável)
+            exact_n_draws = 20000
+            exact_max_candidates = 5000
+            if method in ('exact_coverage_12', 'exact_local_search_11'):
+                try:
+                    exact_n_draws = int(
+                        input("   [exact] n_draws [20000]: ").strip() or "20000")
+                except ValueError:
+                    exact_n_draws = 20000
+                try:
+                    exact_max_candidates = int(
+                        input("   [exact] max_candidates [5000]: ").strip() or "5000")
+                except ValueError:
+                    exact_max_candidates = 5000
 
             opt = PortfolioOptimizer(
                 contests, fixed=fixed, semifixed=semifixed,
@@ -2069,7 +2517,9 @@ def main():
                 method=method,
                 use_local_search=ls,
                 joint_weights=weights,
-                candidate_pool=pool)
+                candidate_pool=pool,
+                exact_n_draws=exact_n_draws,
+                exact_max_candidates=exact_max_candidates)
 
             for i, g in enumerate(portfolio, 1):
                 print(f" {i}. {g}")
@@ -2087,17 +2537,17 @@ def main():
                 print_null_comparison(null_r, "Gerada")
 
         elif op == '17':
-            # Validação isolada dos universos (sem otimizar)
             print("\n🔍 VALIDAÇÃO DOS UNIVERSOS A/B")
             print("   (sem gerar carteira — só conta |A|, |B|, |A∩B|, |A∪B|)")
             opt = PortfolioOptimizer(contests, use_criteria=False)
             try:
-                # Força universe="AB" mas com max_candidates=1 para não
-                # guardar reservoir grande (validação via bitset)
                 opt.generate_universe_pool(
                     universe="AB", max_candidates=1, seed=42)
             except (FileNotFoundError, RuntimeError) as e:
                 print(f"\n❌ {e}")
+
+        elif op == '18':
+            run_pre_publication_tests(contests)
 
         elif op == '2':
             fs = input("\n   Fixas: ").strip()
@@ -2215,15 +2665,16 @@ def main():
                   f"roi={bt['roi']:+.1f}%")
 
         elif op == '12':
+            # FIX v50.0: walk_forward_structural está FORA do except
             try:
                 ts = int(input("\n   Treino [500]: ").strip() or "500")
                 te = int(input("   Teste [50]: ").strip() or "50")
                 st = int(input("   Passo [50]: ").strip() or "50")
             except:
                 ts, te, st = 500, 50, 50
-                es = input("   Excluídas: ").strip()
-                excluded = [int(x) for x in es.split()] if es else []
-                walk_forward_structural(contests, ts, te, st, excluded=excluded)
+            es = input("   Excluídas: ").strip()
+            excluded = [int(x) for x in es.split()] if es else []
+            walk_forward_structural(contests, ts, te, st, excluded=excluded)
 
         elif op == '13':
             try:
@@ -2247,35 +2698,37 @@ def main():
                                  use_criteria_in_A=use_crit)
 
         elif op == '14':
-            print("\n⚖️ COMPARAÇÃO: Pair Clássico vs Adaptive")
+            # NOVO v50.0: compara 4 métodos com pool comum
+            print("\n⚖️ COMPARAÇÃO DE 4 MÉTODOS (pool comum por réplica)")
             if len(contests) < 400:
                 print("   ❌ Histórico insuficiente."); continue
-            train = contests[:-200]; test = contests[-200:]
+            try:
+                ng = int(input("   n_games [5]: ").strip() or "5")
+                nc = int(input("   n_candidates [10000]: ").strip() or "10000")
+                nr = int(input("   n_replicates [20]: ").strip() or "20")
+                tsz = int(input("   test_size [200]: ").strip() or "200")
+            except:
+                ng, nc, nr, tsz = 5, 10000, 20, 200
             fs = input("   Fixas: ").strip()
             fixed = [int(x) for x in fs.split()] if fs else []
             es = input("   Excluídas: ").strip()
             excluded = [int(x) for x in es.split()] if es else []
-            pool_size = min(int(input("   Pool [20000]: ").strip() or "20000"), 50000)
-            n_rep = int(input("   Réplicas [20]: ").strip() or "20")
-            results = {'classic': [], 'adaptive': []}
-            for rep in range(n_rep):
-                random.seed(rep * 997 + 1); np.random.seed(rep * 997 + 1)
-                opt = PortfolioOptimizer(train, fixed=fixed, excluded=excluded,
-                                         use_criteria=False)
-                pool = opt.generate_pool(pool_size)
-                common = pool if len(pool) <= 50000 else random.sample(pool, 50000)
-                p_c = opt.select_covering(common, 5, level='pair')
-                p_a = opt.select_covering_adaptive(common, 5,
-                                                    HistoricalProfile(train), level='pair')
-                results['classic'].append(opt.backtest(p_c, test)['draws_with_win_rate'])
-                results['adaptive'].append(opt.backtest(p_a, test)['draws_with_win_rate'])
-            for k, arr in results.items():
-                arr = np.array(arr)
-                print(f"   {k:<10} {arr.mean():.4f} ± {arr.std():.4f}")
-            ca, ad = np.array(results['classic']), np.array(results['adaptive'])
-            t, p = ttest_rel(ad, ca, alternative='greater')
-            print(f"   Adaptive>Classic: diff={np.mean(ad-ca):+.4f} "
-                  f"t={t:+.2f} p={p:.4f} {'🔍' if p < 0.05 else '  '}")
+            try:
+                exact_n_draws = int(
+                    input("   [exact] n_draws [20000]: ").strip() or "20000")
+            except:
+                exact_n_draws = 20000
+            try:
+                exact_max_candidates = int(
+                    input("   [exact] max_candidates [5000]: ").strip() or "5000")
+            except:
+                exact_max_candidates = 5000
+            method_comparison_experiment(
+                contests, n_games=ng, n_candidates=nc,
+                n_replicates=nr, test_size=tsz,
+                fixed=fixed, excluded=excluded,
+                exact_n_draws=exact_n_draws,
+                exact_max_candidates=exact_max_candidates)
 
         elif op == '15':
             print("\n⚖️ EXPERIMENTO 4 BRAÇOS")
