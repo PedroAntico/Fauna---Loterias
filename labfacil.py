@@ -2,16 +2,27 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.2.0
+LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.3.0
 
-EVOLUÇÃO v3.1.0 → v3.2.0  (LineColumnAnalyzer v2):
+EVOLUÇÃO v3.2.0 → v3.3.0:
+  ✅ Menu reorganizado: opções 7 (Relatório completo) e 8 (Exportar CSVs)
+     removidas. No lugar, opção 7 = Análise personalizada de dezenas.
+  ✅ NOVO CustomNumberSetAnalyzer: conta quantas dezenas de um conjunto
+     escolhido aparecem em cada concurso (0, 1, 2, ..., k).
+     Colunas: frequência, %, % acumulado, último, atraso, média (1 em X),
+     maior atraso, Teórico (hipergeométrico), esperado, obs/exp.
+  ✅ NOVO run_custom_number_analysis: input interativo, validação e
+     print da tabela.
+  ✅ Demais funções (relatório completo, exports TXT/HTML/CSV) mantidas
+     no arquivo como API (podem ser chamadas externamente) mas fora do
+     menu principal.
+
+EVOLUÇÃO v3.1.0 → v3.2.0:
   ✅ A. min_count=3 nos rankings (raros < 3 ocorrências omitidos)
-  ✅ A. Categorização explícita: frequente / intermediario / raro
   ✅ B. μ(gap) SEMPRE só sobre gaps CONCLUÍDOS (atraso atual é censurado)
   ✅ C. P_teo para padrões ORDENADOS via permutações distintas
   ✅ D. Labels honestos: "MAIOR ATRASO ATUAL" (⚠️ NÃO preditivo)
-  ✅ E. Joint: min_count=3 + P_teo_joint via DP de matrizes 5×5
-         + obs_vs_exp + percentil empírico + opção sort_by
+  ✅ E. Joint: min_count=3 + P_teo_joint via DP + obs/exp + percentil
 
 AVISO MATEMÁTICO:
   Atraso NÃO é previsão. P(k-comb) e P(posição) são referências
@@ -40,7 +51,7 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 # ============================================================
 # CONSTANTES
 # ============================================================
-VERSION = "3.2.0"
+VERSION = "3.3.0"
 
 PRIMES = {2, 3, 5, 7, 11, 13, 17, 19, 23}
 MOLDURA = {1, 2, 3, 4, 5, 6, 10, 11, 15, 16, 20, 21, 22, 23, 24, 25}
@@ -61,7 +72,7 @@ COLUNAS = {
     'C4': {4, 9, 14, 19, 24},
     'C5': {5, 10, 15, 20, 25},
 }
-GRUPOS = LINHAS  # compat
+GRUPOS = LINHAS
 
 SIMULATED_PRIZE_TABLE = {11: 6.0, 12: 12.0, 13: 30.0, 14: 1500.0, 15: 1800000.0}
 SIMULATED_CUSTO = 3.5
@@ -746,7 +757,6 @@ class AdaptiveStructuralProfile:
                 source[key] = f"{self.window_mode}:{len(feats)}"
 
         elif self.window_mode == 'weighted':
-            # Blocos NÃO sobrepostos
             n_total = len(self.contests)
             slices = []
             prev = 0
@@ -949,6 +959,208 @@ class FixedNumberAnalyzer:
 
 
 # ============================================================
+# 5c.5. CUSTOM NUMBER SET ANALYZER (NOVO v3.3.0)
+# ============================================================
+class CustomNumberSetAnalyzer:
+    """
+    Analisa quantas dezenas de um conjunto informado pelo usuário
+    aparecem em cada concurso do histórico.
+
+    Exemplo: para 10 dezenas escolhidas, mede ocorrências exatas
+    de 0, 1, 2, ... até 10 acertos do conjunto.
+
+    Colunas:
+      - Frequência:  nº de concursos com exatamente N acertos
+      - %:           fração do total
+      - % acum:      fração com ≥ N acertos (leitura de baixo pra cima)
+      - Último:      concurso da última ocorrência
+      - Atraso:      concursos desde a última ocorrência
+      - Média:       n_contests / count → "1 em X"
+      - Maior:       máximo intervalo observado (inclui o atual)
+      - Teórico:     P(hipergeométrica) se sorteio uniforme
+      - exp:         Teórico × n_contests
+      - obs/exp:     razão observado / esperado (~1 = conforme acaso)
+
+    Atraso e frequência histórica NÃO são previsões.
+    """
+
+    def __init__(self, contests, dezenas):
+        self.contests = contests
+        self.dezenas = sorted(set(dezenas))
+        self.dezenas_set = set(self.dezenas)
+
+        if not self.dezenas:
+            raise ValueError("Informe pelo menos uma dezena.")
+        if len(self.dezenas) > 25:
+            raise ValueError("Máximo de 25 dezenas.")
+        if any(d < 1 or d > 25 for d in self.dezenas):
+            raise ValueError("As dezenas devem estar entre 1 e 25.")
+        if not contests:
+            raise ValueError("Histórico vazio.")
+
+        self.last_concurso = contests[-1]['concurso']
+        self.first_concurso = contests[0]['concurso']
+        self.n_contests = len(contests)
+
+        self.stats = self._calculate()
+
+    @staticmethod
+    def _theoretical_prob(k, hits):
+        """P(exatamente `hits` de k dezenas aparecem num concurso uniforme)."""
+        if hits < 0 or hits > k:
+            return 0.0
+        return (comb(k, hits) * comb(25 - k, 15 - hits)) / comb(25, 15)
+
+    def _calculate(self):
+        k = len(self.dezenas)
+        occurrences = {n: [] for n in range(k + 1)}
+
+        for contest in self.contests:
+            hits = len(self.dezenas_set & set(contest['dezenas']))
+            occurrences[hits].append(contest['concurso'])
+
+        result = {}
+        for hits, appearances in occurrences.items():
+            count = len(appearances)
+            p_teo = self._theoretical_prob(k, hits)
+            expected = p_teo * self.n_contests
+
+            if count:
+                last = appearances[-1]
+                delay = self.last_concurso - last
+
+                gaps = [appearances[0] - self.first_concurso]
+                gaps.extend(
+                    appearances[i] - appearances[i - 1]
+                    for i in range(1, len(appearances))
+                )
+                gaps.append(delay)
+
+                max_gap = max(gaps)
+                mean_interval = self.n_contests / count
+            else:
+                last = None
+                delay = None
+                max_gap = None
+                mean_interval = None
+
+            result[hits] = {
+                'count': count,
+                'frequency': count / self.n_contests,
+                'last_concurso': last,
+                'current_delay': delay,
+                'mean_interval': mean_interval,
+                'max_gap': max_gap,
+                'appearances': appearances,
+                'p_teo': p_teo,
+                'expected': expected,
+                'obs_vs_exp': (count / expected) if expected > 0 else None,
+            }
+
+        return result
+
+    def print_report(self):
+        print("\n" + "=" * 120)
+        print("🎯 ANÁLISE PERSONALIZADA DE DEZENAS")
+        print("=" * 120)
+        print("Dezenas analisadas: "
+              + " ".join(f"{d:02d}" for d in self.dezenas))
+        print(f"Quantidade selecionada: {len(self.dezenas)}")
+        print(f"Histórico: {self.n_contests} concursos "
+              f"({self.first_concurso} até {self.last_concurso})")
+
+        print("\nFrequência exata de dezenas selecionadas por concurso:")
+        print(
+            f"\n{'Qtde':>5} │ {'Frequência':>10} │ {'%':>7} │ {'% acum':>7} │ "
+            f"{'Último':>8} │ {'Atraso':>8} │ {'Média':>13} │ "
+            f"{'Maior':>6} │ {'Teórico':>8} │ {'exp':>7} │ {'obs/exp':>8}"
+        )
+        print("-" * 120)
+
+        # % acumulada: fração com ≥ N acertos, acumulando de baixo pra cima
+        rows_asc = sorted(self.stats.items())
+        cum_up = {}
+        acc = 0.0
+        for hits, s in rows_asc:
+            acc += s['frequency']
+            cum_up[hits] = acc
+
+        for hits, s in sorted(self.stats.items(), reverse=True):
+            last = (str(s['last_concurso'])
+                    if s['last_concurso'] is not None else "—")
+            delay = (str(s['current_delay'])
+                     if s['current_delay'] is not None else "—")
+            mean = (f"1 em {s['mean_interval']:.0f}"
+                    if s['mean_interval'] is not None else "—")
+            maximum = (str(s['max_gap'])
+                       if s['max_gap'] is not None else "—")
+            p_teo = f"{s['p_teo'] * 100:>7.3f}%"
+            exp = f"{s['expected']:>7.2f}"
+            oe = (f"{s['obs_vs_exp']:>8.2f}"
+                  if s['obs_vs_exp'] is not None else "       —")
+            print(
+                f"{hits:>3} dez │ "
+                f"{s['count']:>10} │ "
+                f"{s['frequency'] * 100:>6.2f}% │ "
+                f"{cum_up[hits] * 100:>6.2f}% │ "
+                f"{last:>8} │ "
+                f"{delay:>8} │ "
+                f"{mean:>13} │ "
+                f"{maximum:>6} │ "
+                f"{p_teo} │ "
+                f"{exp} │ "
+                f"{oe}"
+            )
+
+        print("\nObservações:")
+        print("  • Frequência = nº de concursos com exatamente aquela")
+        print("    quantidade de dezenas selecionadas.")
+        print("  • % acum = fração de concursos com ≥ `Qtde` dezenas.")
+        print("  • Atraso = concursos desde a última ocorrência.")
+        print("  • Média = total de concursos / frequência absoluta.")
+        print("  • Maior = máximo intervalo observado (inclui o atual).")
+        print("  • Teórico = P(hipergeométrica) se o sorteio fosse uniforme.")
+        print("  • obs/exp ≈ 1 → conforme esperado por acaso.")
+        print("  • Atraso e frequência NÃO são previsões.")
+
+        total = sum(s['count'] for s in self.stats.values())
+        print(f"\nConferência: soma das frequências = {total} concursos.")
+
+
+def run_custom_number_analysis(contests):
+    print("\n" + "=" * 70)
+    print("🎯 ANÁLISE PERSONALIZADA DE DEZENAS")
+    print("=" * 70)
+    print("Informe as dezenas que deseja analisar.")
+    print("Exemplo: 01 02 08 11 14 16 17 19 20 25")
+    print("Digite de 1 a 25 dezenas. Digite 0 para cancelar.\n")
+
+    raw = input("Dezenas: ").strip()
+    if not raw:
+        print("Nenhuma dezena informada.")
+        return
+
+    try:
+        dezenas = [int(x) for x in raw.replace(",", " ").replace(";", " ").split()]
+    except ValueError:
+        print("❌ Entrada inválida. Use somente números.")
+        return
+
+    if dezenas == [0]:
+        print("Análise cancelada.")
+        return
+    if len(dezenas) != len(set(dezenas)):
+        print("❌ Existem dezenas repetidas.")
+        return
+    if len(dezenas) > 25 or any(d < 1 or d > 25 for d in dezenas):
+        print("❌ Informe de 1 a 25 dezenas distintas, entre 1 e 25.")
+        return
+
+    analyzer = CustomNumberSetAnalyzer(contests, dezenas)
+    analyzer.print_report()
+
+
+# ============================================================
 # 5d. STRUCTURAL PATTERN ANALYZER
 # ============================================================
 class StructuralPatternAnalyzer:
@@ -1083,7 +1295,8 @@ class AdaptiveGameScorer:
         return scored
 
     def select_best(self, games, n_select):
-        return [g for _, g in ranked[:n_select]] if (ranked := self.rank(games)) else []
+        ranked = self.rank(games)
+        return [g for _, g in ranked[:n_select]] if ranked else []
 
     def filter_valid(self, games):
         return [g for g in games if self.profile.passes(g)]
@@ -1133,14 +1346,12 @@ def _count_joint_matrices_cached(row_sums, col_sums):
 
         ways = 0
 
-        # Célula = 0
         if col_idx < 4:
             ways += dp(row_idx, col_idx + 1, col_state, row_count)
         else:
             if row_count == target_row:
                 ways += dp(row_idx + 1, 0, col_state, 0)
 
-        # Célula = 1
         if col_state[col_idx] < target_c[col_idx]:
             new_col = list(col_state)
             new_col[col_idx] += 1
@@ -1160,21 +1371,9 @@ def _count_joint_matrices_cached(row_sums, col_sums):
 
 
 # ============================================================
-# 5f. LINE / COLUMN ANALYZER (v3.2)
+# 5f. LINE / COLUMN ANALYZER
 # ============================================================
 class LineColumnAnalyzer:
-    """
-    Analisa o volante 5×5.
-
-    v3.2 — Correções sobre v3.1:
-      A. Categorização por frequência (frequente/intermediario/raro)
-      B. μ(gap) SEMPRE calculado só sobre gaps CONCLUÍDOS
-      C. P_teo para padrões ordenados (soma de permutações)
-      D. Labels "maior atraso atual (NÃO preditivo)"
-      E. Joint: P_teo_joint via DP + min_count + obs/exp
-
-    ⚠️  Atraso NÃO é previsão. Frequência histórica é descritiva.
-    """
     def __init__(self, contests):
         self.contests = contests
         self.feats = [self._per_concurso(c) for c in contests]
@@ -2118,7 +2317,6 @@ def _run_adaptive_backtest(contests, profile, n_test, n_games, seed,
                   f"profile falhou ({e})")
             continue
 
-        # UMA pool por concurso
         if real_ok:
             pool_size = max(30, n_games * 4)
             cand = adapter.generate(train, local_profile, pool_size,
@@ -2372,7 +2570,7 @@ def input_games():
 
 
 # ============================================================
-# 10. EXPORTS CSV
+# 10. EXPORTS CSV (mantidos como API; fora do menu)
 # ============================================================
 def export_delay_csv(contests, ks=(3, 4, 5, 6), method='z_score',
                      top_n=200, min_count=2, out_dir=None):
@@ -2454,7 +2652,7 @@ def export_backtest_csv(bt, out_dir=None):
 
 
 # ============================================================
-# 11. RELATÓRIOS TXT/HTML
+# 11. RELATÓRIOS TXT/HTML (mantidos como API; fora do menu)
 # ============================================================
 def export_full_report_txt(contests, delays_all, bt_result=None,
                            line_col_analyzer=None, out_path=None):
@@ -2901,7 +3099,7 @@ def _ask_adaptive_profile(contests):
 
 
 # ============================================================
-# 13. RELATÓRIO COMPLETO
+# 13. RELATÓRIO COMPLETO (API, não no menu)
 # ============================================================
 def _full_report(contests, prizes_hist):
     prize_mode = 'historical' if prizes_hist else 'simulated'
@@ -2995,12 +3193,11 @@ def main():
         print("[4]  Análise de ciclos e grupos")
         print("[5]  Backtest walk-forward clássico")
         print("[6]  Avaliar jogos do usuário")
-        print("[7]  Relatório completo (com export)")
-        print("[8]  Exportar CSVs")
-        print("[9]  Perfil estrutural adaptativo + backtest")
-        print("[10] Analisar fixas vs estrutura histórica")
-        print("[11] Analisar padrões pequenos")
-        print("[12] Linhas e colunas (volante 5×5)")
+        print("[7]  Análise personalizada de dezenas")
+        print("[8]  Perfil estrutural adaptativo + backtest")
+        print("[9]  Analisar fixas vs estrutura histórica")
+        print("[10] Analisar padrões pequenos")
+        print("[11] Linhas e colunas (volante 5×5)")
         print("[0]  Sair")
         op = input("Escolha: ").strip()
 
@@ -3073,17 +3270,9 @@ def main():
                                 prizes_hist=prizes_hist)
 
         elif op == '7':
-            if not can_run_bt:
-                print("❌ Relatório completo desabilitado (histórico inválido).")
-                continue
-            _full_report(contests, prizes_hist)
+            run_custom_number_analysis(contests)
 
         elif op == '8':
-            print("\n💾 Exportando CSVs...")
-            export_delay_csv(contests)
-            export_structural_csv(contests)
-
-        elif op == '9':
             if not can_run_bt:
                 print("❌ Backtest adaptativo desabilitado.")
                 continue
@@ -3101,7 +3290,7 @@ def main():
                                    seed=42, prize_mode=prize_mode,
                                    prizes_hist=prizes_hist)
 
-        elif op == '10':
+        elif op == '9':
             fx = input("\n   Fixas (ex: 1 14): ").strip()
             if not fx:
                 continue
@@ -3115,10 +3304,10 @@ def main():
                 continue
             FixedNumberAnalyzer(contests, fixas).print_report()
 
-        elif op == '11':
+        elif op == '10':
             StructuralPatternAnalyzer(contests).print_report()
 
-        elif op == '12':
+        elif op == '11':
             print("\n🔲 LINHAS E COLUNAS (volante 5×5)")
             print("   ℹ️  min_count=3: padrões com < 3 ocorrências são omitidos.")
             print("   ℹ️  μ(gap) = média dos gaps CONCLUÍDOS (sem o atraso atual).")
