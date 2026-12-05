@@ -551,43 +551,76 @@ def backtest_portfolio(portfolio, test_draws):
 # ============================================================
 # NOVO v50.0.1: FILTRO HISTÓRICO
 # ============================================================
+
 def filter_historical_duplicates(candidates, historical, verbose=True):
     """
-    Remove candidatos que coincidem EXATAMENTE com algum jogo histórico.
-    Registra a maior interseção entre os candidatos aceitos e o histórico.
+    Remove candidatos idênticos a concursos históricos.
 
-    Estratégia:
-      1. Rank colex das combinações históricas (set) → O(1) por consulta.
-      2. Bitmask vetorizado (numpy) para max_intersection dos aceitos.
+    Aceita histórico nos formatos:
+      - {'concurso': ..., 'data': ..., 'dezenas': [...]}
+      - lista/tupla com 15 dezenas.
 
-    Critério do projeto: rejeitar se max_intersection == 15
-    (equivalente a "jogo idêntico a um resultado histórico"). Jogos com
-    14 dezenas em comum são ACEITOS — o filtro não remove proximidades,
-    apenas duplicatas exatas.
+    Jogos com 14 dezenas em comum são aceitos.
+    Apenas duplicatas exatas são rejeitadas.
     """
+
     if not candidates:
         return [], {
-            'evaluated': 0, 'rejected_historical': 0, 'accepted': 0,
+            'evaluated': 0,
+            'rejected_historical': 0,
+            'accepted': 0,
             'historical_draws': len(historical) if historical else 0,
-            'max_intersection_accepted': 0, 'duplicates_input': 0,
+            'max_intersection_accepted': 0,
+            'duplicates_input': 0,
         }
-    if not historical:
+
+    # Normaliza os concursos históricos.
+    historical_games = []
+
+    for idx, item in enumerate(historical or []):
+        if isinstance(item, dict):
+            if 'dezenas' not in item:
+                raise ValueError(
+                    f"Concurso histórico {idx} sem campo 'dezenas'."
+                )
+            game = item['dezenas']
+        else:
+            game = item
+
+        game = tuple(sorted(int(x) for x in game))
+
+        if (len(game) != 15
+                or len(set(game)) != 15
+                or any(x < 1 or x > 25 for x in game)):
+            raise ValueError(
+                f"Concurso histórico inválido na posição {idx}: {game}"
+            )
+
+        historical_games.append(game)
+
+    if not historical_games:
         return list(candidates), {
-            'evaluated': len(candidates), 'rejected_historical': 0,
-            'accepted': len(candidates), 'historical_draws': 0,
-            'max_intersection_accepted': 0, 'duplicates_input': 0,
+            'evaluated': len(candidates),
+            'rejected_historical': 0,
+            'accepted': len(candidates),
+            'historical_draws': 0,
+            'max_intersection_accepted': 0,
+            'duplicates_input': 0,
         }
 
     _warn_if_slow_bitwise()
 
-    hist_ranks = set()
-    hist_masks_list = []
-    for h in historical:
-        hs = tuple(sorted(h))
-        hist_ranks.add(_rank_15(hs))
-        hist_masks_list.append(BITMASK_CACHE.get_mask(hs))
+    # Índices combinatórios dos resultados históricos.
+    hist_ranks = {
+        _rank_15(game)
+        for game in historical_games
+    }
 
-    hist_masks = np.array(hist_masks_list, dtype=np.uint32)
+    # Máscaras históricas.
+    hist_masks = np.array(
+        [BITMASK_CACHE.get_mask(game) for game in historical_games],
+        dtype=np.uint32
+    )
 
     accepted = []
     accepted_seen = set()
@@ -595,46 +628,61 @@ def filter_historical_duplicates(candidates, historical, verbose=True):
     dup_input = 0
     max_intersection = 0
 
-    for game in candidates:
-        g = tuple(sorted(game))
-        if g in accepted_seen:
+    for idx, candidate in enumerate(candidates):
+        game = tuple(sorted(int(x) for x in candidate))
+
+        if (len(game) != 15
+                or len(set(game)) != 15
+                or any(x < 1 or x > 25 for x in game)):
+            raise ValueError(
+                f"Candidato inválido na posição {idx}: {game}"
+            )
+
+        # Duplicata dentro da própria população.
+        if game in accepted_seen:
             dup_input += 1
             continue
 
-        r = _rank_15(g)
-        if r in hist_ranks:
+        # Duplicata exata no histórico.
+        rank = _rank_15(game)
+
+        if rank in hist_ranks:
             rejected += 1
             continue
 
-        accepted_seen.add(g)
-        accepted.append(list(g))
+        accepted_seen.add(game)
+        accepted.append(list(game))
 
-        gm = np.uint32(BITMASK_CACHE.get_mask(g))
-        inter = hist_masks & gm
-        hits = _bitcount_inline(inter)
-        max_i = int(hits.max())
-        if max_i > max_intersection:
-            max_intersection = max_i
+        # Maior interseção com qualquer resultado histórico.
+        game_mask = np.uint32(BITMASK_CACHE.get_mask(game))
+        intersections = _bitcount_inline(hist_masks & game_mask)
+        max_hits = int(intersections.max())
+
+        max_intersection = max(max_intersection, max_hits)
 
     audit = {
         'evaluated': len(candidates),
         'rejected_historical': rejected,
         'accepted': len(accepted),
-        'historical_draws': len(historical),
+        'historical_draws': len(historical_games),
         'max_intersection_accepted': max_intersection,
         'duplicates_input': dup_input,
     }
+
     if verbose:
-        print(f"\n🧹 FILTRO HISTÓRICO")
+        print("\n🧹 FILTRO HISTÓRICO")
         print(f"   Candidatos avaliados:    {audit['evaluated']:>8,}")
         print(f"   Concursos históricos:    {audit['historical_draws']:>8,}")
         print(f"   Rejeitados (histórico):  {audit['rejected_historical']:>8,}")
         print(f"   Duplicatas na entrada:   {audit['duplicates_input']:>8,}")
         print(f"   Aceitos:                 {audit['accepted']:>8,}")
-        print(f"   Máx interseção aceitos:  {audit['max_intersection_accepted']}/15 "
-              f"(=15 rejeitaria por histórico)")
+        print(
+            f"   Máx interseção aceitos:  "
+            f"{audit['max_intersection_accepted']}/15"
+        )
 
     return accepted, audit
+
 
 
 # ============================================================
@@ -952,7 +1000,19 @@ class JointPortfolioOptimizer:
                 + weights.get('structure', 0.0) * su)
 
     def local_search(self, portfolio, weights, n_iter=2, max_candidates=50):
-        if self.n_cand <= self.n_games:
+        
+        if len(portfolio) != self.n_games:
+            raise ValueError(
+                f"Portfólio incompleto: "
+                f"{len(portfolio)}/{self.n_games}"  )
+
+        portfolio_keys = [tuple(sorted(g)) for g in portfolio]
+
+        if len(set(portfolio_keys)) != len(portfolio_keys):
+            raise ValueError(
+                "Portfólio contém jogos duplicados." )
+
+             if self.n_cand <= self.n_games:
             return portfolio
         sample_size = min(1500, self.n_cand)
         sample_idx = self.rng.sample(range(self.n_cand), sample_size)
@@ -2466,10 +2526,11 @@ def method_comparison_operational(contests, n_games=5,
                     pool = opt.generate_pool(20000)
                     pool, _ = filter_historical_duplicates(pool, train, verbose=False)
                     t0 = time.time()
-                    port = opt.optimize(
-                        n_games=n_games, method=method, seed=rep * 997 + 1,
-                        mc_n_draws=20000, mc_max_candidates=5000,
-                        apply_history_filter=False)
+                    
+                    port = opt.optimize(  n_games=n_games,  method=method,
+                        candidate_pool=pool, seed=rep * 997 + 1, mc_n_draws=20000,
+                        mc_max_candidates=5000,  apply_history_filter=False)
+
                     elapsed = time.time() - t0
                     results[name]['n_cand'].append(5000)
                 else:
@@ -2598,13 +2659,64 @@ def search_best_fixed_oos(contests, n_fixed=3, top_n=20,
 # ============================================================
 # NOVO v50.0.1: PRE-PUBLICATION TESTS
 # ============================================================
+
+def test_historical_filter():
+    historical = [
+        {
+            'concurso': 1,
+            'data': '01/01/2026',
+            'dezenas': list(range(1, 16))
+        },
+        {
+            'concurso': 2,
+            'data': '02/01/2026',
+            'dezenas': list(range(11, 26))
+        }
+    ]
+
+    candidates = [
+        list(range(1, 16)),  # Histórico: deve rejeitar
+        list(range(2, 17)),  # Novo: deve aceitar
+        list(range(10, 25)), # Novo: deve aceitar
+    ]
+
+    accepted, audit = filter_historical_duplicates(
+        candidates, historical, verbose=True
+    )
+
+    assert len(accepted) == 2
+    assert audit['rejected_historical'] == 1
+    assert audit['accepted'] == 2
+    assert audit['historical_draws'] == 2
+
+    hist_set = {
+        tuple(sorted(h['dezenas']))
+        for h in historical
+    }
+
+    assert all(tuple(g) not in hist_set for g in accepted)
+
+    print("✅ TESTE DO FILTRO HISTÓRICO APROVADO")
+
+    return True
+
+                                      
 def run_pre_publication_tests(contests):
     """Roda os testes mínimos antes de publicar v50.0.1."""
     print("\n" + "=" * 70)
     print("🧪 PRE-PUBLICATION TESTS v50.0.1")
     print("=" * 70)
     results = []
-
+        # 0. Teste isolado do filtro histórico
+    try:
+        test_historical_filter()
+        results.append(("filtro_historico_unitario", True, "OK"))
+    except Exception as e:
+        results.append((
+            "filtro_historico_unitario",
+            False,
+            f"{type(e).__name__}: {e}"
+        ))
     # 1. Sintaxe — compilar de verdade
     try:
         py_compile.compile(__file__, doraise=True)
