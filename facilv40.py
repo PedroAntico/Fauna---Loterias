@@ -2862,9 +2862,9 @@ def run_pre_publication_tests(contests):
             results.append(("pool_comum", False, str(e)[:60]))
 
     # 10. Backtest REAL
-    if portfolio and len(contests) >= 20:
+    if portfolios and len(contests) >= 20:
          try:
-             sample_port = next(iter(portfolio.values()))
+             sample_port = next(iter(portfolios.values()))
              test_draws = contests[-20:]
              bt = opt.backtest(sample_port, test_draws)
 
@@ -2901,7 +2901,7 @@ def run_pre_publication_tests(contests):
                 ))
 
         except Exception as e:
-                results.append((
+             results.append((
                     "backtest_real",
                     False,
                     str(e)[:60]
