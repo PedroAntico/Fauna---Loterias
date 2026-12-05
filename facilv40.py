@@ -2901,11 +2901,7 @@ def run_pre_publication_tests(contests):
                 ))
 
         except Exception as e:
-             results.append((
-                    "backtest_real",
-                    False,
-                    str(e)[:60]
-                ))
+            results.append(( "backtest_real", False, str(e)[:60] ))
 
     # 11. Filtro histórico não aceita jogos históricos
     if pool is not None and contests:
