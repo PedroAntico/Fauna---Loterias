@@ -1006,16 +1006,18 @@ class JointPortfolioOptimizer:
                 f"Portfólio incompleto: "
                 f"{len(portfolio)}/{self.n_games}"  )
 
-        portfolio_keys = [tuple(sorted(g)) for g in portfolio]
+                portfolio_keys = [tuple(sorted(g)) for g in portfolio]
 
         if len(set(portfolio_keys)) != len(portfolio_keys):
             raise ValueError(
-                "Portfólio contém jogos duplicados." )
+                "Portfólio contém jogos duplicados."
+            )
 
-            if self.n_cand <= self.n_games:
+        if self.n_cand <= self.n_games:
             return portfolio
+
         sample_size = min(1500, self.n_cand)
-        sample_idx = self.rng.sample(range(self.n_cand), sample_size)
+        sample_idx = self.rng.sample( range(self.n_cand), sample_size )
         best = list(portfolio)
         best_q = self.score_portfolio(best, weights)
         print(f"\n   🔧 LOCAL SEARCH (joint, {n_iter} iters × {max_candidates} cand/jogo)")
