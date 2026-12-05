@@ -1004,12 +1004,19 @@ class CustomNumberSetAnalyzer:
 
         self.stats = self._calculate()
 
-    @staticmethod
+        @staticmethod
     def _theoretical_prob(k, hits):
-        """P(exatamente `hits` de k dezenas aparecem num concurso uniforme)."""
-        if hits < 0 or hits > k:
+        """
+        Probabilidade hipergeométrica de exatamente `hits`
+        dezenas selecionadas aparecerem em um sorteio de 15.
+        """
+        if hits < max(0, k - 10) or hits > min(k, 15):
             return 0.0
-        return (comb(k, hits) * comb(25 - k, 15 - hits)) / comb(25, 15)
+
+        numerador = comb(k, hits) * comb(25 - k, 15 - hits)
+        denominador = comb(25, 15)
+
+        return numerador / denominador
 
     def _calculate(self):
         k = len(self.dezenas)
@@ -1077,12 +1084,13 @@ class CustomNumberSetAnalyzer:
         )
         print("-" * 120)
 
-        # % acumulada: fração com ≥ N acertos, acumulando de baixo pra cima
-        rows_asc = sorted(self.stats.items())
+        # % acumulada: fração de concursos com pelo menos N acertos.
+        # Acumula do maior número de acertos para o menor.
         cum_up = {}
         acc = 0.0
-        for hits, s in rows_asc:
-            acc += s['frequency']
+
+        for hits in sorted(self.stats.keys(), reverse=True):
+            acc += self.stats[hits]['frequency']
             cum_up[hits] = acc
 
         for hits, s in sorted(self.stats.items(), reverse=True):
