@@ -2863,7 +2863,7 @@ def run_pre_publication_tests(contests):
 
     # 10. Backtest REAL
     if portfolios and len(contests) >= 20:
-         try:
+        try:
              sample_port = next(iter(portfolios.values()))
              test_draws = contests[-20:]
              bt = opt.backtest(sample_port, test_draws)
