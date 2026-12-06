@@ -1011,7 +1011,7 @@ class CustomNumberSetAnalyzer:
         dezenas selecionadas aparecerem em um sorteio de 15.
         """
         if hits < max(0, k - 10) or hits > min(k, 15):
-        return 0.0
+            return 0.0
 
         numerador = comb(k, hits) * comb(25 - k, 15 - hits)
         denominador = comb(25, 15)
