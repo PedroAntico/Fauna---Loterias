@@ -1037,10 +1037,8 @@ class CustomNumberSetAnalyzer:
                 delay = self.last_concurso - last
 
                 gaps = [appearances[0] - self.first_concurso]
-                gaps.extend(
-                    appearances[i] - appearances[i - 1]
-                    for i in range(1, len(appearances))
-                )
+                gaps.extend(appearances[i] - appearances[i - 1] - 1
+                    for i in range(1, len(appearances)))
                 gaps.append(delay)
 
                 max_gap = max(gaps)
