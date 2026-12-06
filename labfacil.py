@@ -1004,7 +1004,7 @@ class CustomNumberSetAnalyzer:
 
         self.stats = self._calculate()
 
-        @staticmethod
+    @staticmethod
     def _theoretical_prob(k, hits):
         """
         Probabilidade hipergeométrica de exatamente `hits`
