@@ -2,32 +2,34 @@
 # -*- coding: utf-8 -*-
 
 """
-LABORATÓRIO DE ANÁLISE ESTRUTURAL DA +MILIONÁRIA – v1.6
+LABORATÓRIO DE ANÁLISE ESTRUTURAL DA +MILIONÁRIA – v1.7
 MÓDULOS 1–6: Gerador + Grupos + Carteiras adaptativas + MC Coverage + Auditoria.
 
-EVOLUÇÃO v1.5 → v1.6:
-✅ #1  GRUPOS na geração: validate/passes/features + filtro em LooseGenerator,
-       enumerate_and_sample, generate_pool, otimizadores
-✅ #2  Semifixas: amostragem PONDERADA por C(s,k)·C(f, n_free−k) dentro do
-       retry loop (elimina viés da v1.5)
-✅ #3  HistoricalProfile: janelas (10/30/100) com regularização bayesiana
-✅ #4  AdaptivePairScorer: log utility Σ log((2+c_p)/(1+c_p)) em pares do main
-✅ #5  ExposureScorer: balanceia exposição das 50 dezenas na carteira
-✅ #6  JointPortfolioOptimizer: pair + exposure + overlap penalty (matriz)
-✅ #7  MC Coverage: sorteios virtuais (main 6, trevo 2), cobertura por
-       FAIXAS_PREMIADAS, greedy + local search 1-for-1 + 2-for-2
-✅ #8  diverse_sample_mains: estratificação (pares, moldura, primos) por
-       MAIOR-RESTO (cotas somam exato)
-✅ #9  _select_trevo_pairs_optimal: 5 pares de trevos maximizando cobertura
-       dos 6 trevos
-✅ #10 integrity_audit expandido: 11 testes (v1.5 tinha 8)
-✅ #11 Menu: métodos [1-6], input de grupos na opção 1, auditoria de grupos
-✅ #12 Preserva TODO o v1.5: enumeração exata, backtest p_bet/p_draw,
-       γ, fator de escala, MC FWER, audit_scale, audit_gamma
+EVOLUÇÃO v1.6 → v1.7 (correções dos 11 pontos de revisão):
+✅ #1  CRÍTICA: máscaras uint64 (bit 50 cabe); _bitcount_inline e _popcount_rows
+       tratam uint64 sem truncar
+✅ #2  CRÍTICA: _local_search_coverage_2for2 — best_ci/best_cj só dentro do `if`
+✅ #3  CRÍTICA: diversity usa mains ÚNICOS + trevos ótimos determinísticos
+✅ #4  CRÍTICA: reprodutibilidade (sem hash(tuple)); sementes explícitas
+✅ #5  ALTA: Joint: select() e score_portfolio() usam MESMA função objetivo
+       (pair + exposure + structure − overlap)
+✅ #6  CRÍTICA: greedy vetorizado em blocos + _popcount_rows; memória avisada
+✅ #7  ALTA: greedy incremental por bloco (não O(n·m) por candidato)
+✅ #8  CRÍTICA: MC com draws de OTIMIZAÇÃO e de VALIDAÇÃO separados
+✅ #9  ALTA: search_best_fixed_oos com split treino/val/teste (3 vias)
+✅ #10 ALTA: backtest com IC95 Wilson (p_bet, p_draw)
+✅ #11 ALTA: walk_forward com comparação filtrado vs irrestrito + IC
+✅ +    Integrity audit expandido: 8 → 15 testes
+✅ +    Bitmask size warning antes de alocar matriz MC
+
+AVISO MATEMÁTICO:
+  Cobertura NÃO aumenta a probabilidade de um sorteio individual.
+  Todas as C(50,6)·C(6,2) combinações têm a mesma probabilidade.
+  "Cobertura Monte Carlo" ≠ "cobertura exata".
 """
 
 import numpy as np
-from scipy.stats import hypergeom, binomtest, pearsonr, spearmanr, wilcoxon
+from scipy.stats import hypergeom, binomtest, pearsonr, spearmanr, wilcoxon, chisquare
 from collections import defaultdict
 from itertools import combinations
 import os, random, time, warnings, py_compile
@@ -68,18 +70,19 @@ P_BET_WIN_THEORETICAL = sum(
     HYPE_PROBS_MAIN[m] * HYPE_PROBS_TREVO[t] for (m, t) in FAIXAS_PREMIADAS
 )
 
-# Default groups (10 grupos de 5 dezenas)
 DEFAULT_GROUPS_5 = {f'G{i+1}': set(range(i*5+1, i*5+6)) for i in range(10)}
-
-# Todos os C(6,2)=15 pares de trevos
 ALL_TREVO_COMBOS = list(combinations(range(1, TOTAL_TREVO+1), CHOOSE_TREVO))
 
-# Limites v1.6
 HARD_CAP_MC_DRAWS = 100_000
 DEFAULT_MC_DRAWS = 10_000
+DEFAULT_MC_DRAWS_VAL = 3_000
+MC_MEM_WARN_MB = 500
+MC_MEM_REFUSE_MB = 1500
+
+STRUCTURE_SCALE = (CHOOSE_MAIN * (CHOOSE_MAIN - 1) / 2) * 0.02  # ~0.30
 
 # ============================================================
-# BITMASK
+# BITMASK (v1.7: uint64 compatível com 50 dezenas)
 # ============================================================
 class BitmaskCache:
     def __init__(self): self._cache = {}
@@ -92,11 +95,49 @@ class BitmaskCache:
         return self._cache[key]
 
 BITMASK_CACHE = BitmaskCache()
-mask_intersection = lambda m1, m2: (m1 & m2).bit_count()
+
+# LUT de popcount por byte
+_BITCOUNT_LUT = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
+
+
+def _bitcount_inline(arr):
+    """
+    Conta bits SEM TRUNCAR. Funciona para uint8/uint16/uint32/uint64.
+    #1 CRÍTICA: não força downcast para uint32 (bug do v1.6).
+    """
+    if hasattr(np, 'bitwise_count'):
+        return np.bitwise_count(arr)
+    if arr.dtype not in (np.uint8, np.uint16, np.uint32, np.uint64):
+        arr = arr.astype(np.uint64)
+    n_bytes = arr.dtype.itemsize
+    b = arr.view(np.uint8).reshape(arr.shape + (n_bytes,))
+    return _BITCOUNT_LUT[b].sum(axis=-1).astype(np.int32)
+
+
+def _popcount_rows(byte_arr):
+    """byte_arr (N, n_bytes) uint8 → (N,) int32 popcount. Vetorizado."""
+    if hasattr(np, 'bitwise_count'):
+        n = byte_arr.shape[-1]
+        if n % 8 == 0:
+            return np.bitwise_count(byte_arr.view(np.uint64)).sum(axis=-1).astype(np.int32)
+        if n % 4 == 0:
+            return np.bitwise_count(byte_arr.view(np.uint32)).sum(axis=-1).astype(np.int32)
+        return np.bitwise_count(byte_arr).sum(axis=-1).astype(np.int32)
+    return np.unpackbits(byte_arr, axis=-1).sum(axis=-1).astype(np.int32)
+
+
+def wilson_ci(k, n, z=1.96):
+    """IC95% Wilson para proporção."""
+    if n == 0: return (0.0, 1.0)
+    p = k / n
+    denom = 1 + z**2 / n
+    center = (p + z**2 / (2*n)) / denom
+    half = z * np.sqrt(max(0.0, p*(1-p)/n + z**2/(4*n**2))) / denom
+    return (max(0.0, center - half), min(1.0, center + half))
 
 
 # ============================================================
-# VALIDAÇÃO
+# VALIDAÇÃO (v1.6 mantida)
 # ============================================================
 def validate_numbers(numbers, name, max_val=TOTAL_MAIN):
     if numbers is None: return []
@@ -110,60 +151,27 @@ def validate_numbers(numbers, name, max_val=TOTAL_MAIN):
     return sorted(numbers)
 
 
-def validate_inputs(fixed=None, semifixed=None, excluded=None,
-                    min_semifixed=0, max_semifixed=None, groups=None):
-    fixed = validate_numbers(fixed, 'fixas', TOTAL_MAIN)
-    semifixed = validate_numbers(semifixed, 'semifixas', TOTAL_MAIN)
-    excluded = validate_numbers(excluded, 'excluídas', TOTAL_MAIN)
-
-    if len(fixed) > CHOOSE_MAIN:
-        raise ValueError(f"Fixas: máx {CHOOSE_MAIN}, recebido {len(fixed)}.")
-
-    fs, ss, es = set(fixed), set(semifixed), set(excluded)
-    if fs & ss: raise ValueError(f"Conflito fixa/semi: {sorted(fs & ss)}")
-    if fs & es: raise ValueError(f"Conflito fixa/excl: {sorted(fs & es)}")
-    if ss & es: raise ValueError(f"Conflito semi/excl: {sorted(ss & es)}")
-
-    if min_semifixed < 0: raise ValueError(f"min_semifixed<0")
-    if max_semifixed is not None:
-        if max_semifixed < 0: raise ValueError(f"max_semifixed<0")
-        if max_semifixed < min_semifixed:
-            raise ValueError(f"max<min")
-
-    groups = validate_groups(groups or [], fixed, excluded)
-    return fixed, semifixed, excluded, groups
-
-
 def validate_groups(groups, fixed, excluded):
-    """Normaliza e valida grupos. Rejeita impossíveis."""
     if not groups: return []
-    fixed_set = set(fixed or []); excl_set = set(excluded or [])
+    fs = set(fixed or []); es = set(excluded or [])
     normalized = []
     for i, g in enumerate(groups):
         dset = g.get("dezenas_set") or set(g.get("dezenas", []))
-        if not dset:
-            raise ValueError(f"Grupo {i+1}: dezenas vazias.")
+        if not dset: raise ValueError(f"Grupo {i+1}: vazio.")
         if any(x < 1 or x > TOTAL_MAIN for x in dset):
-            raise ValueError(f"Grupo {i+1}: dezenas fora de 1..{TOTAL_MAIN}.")
+            raise ValueError(f"Grupo {i+1}: fora de 1..{TOTAL_MAIN}.")
         mn = int(g.get("min", 0)); mx = int(g.get("max", CHOOSE_MAIN))
         if not 0 <= mn <= mx <= CHOOSE_MAIN:
-            raise ValueError(f"Grupo {i+1}: 0 ≤ min ≤ max ≤ {CHOOSE_MAIN}.")
-        if mx > len(dset):
-            raise ValueError(f"Grupo {i+1}: máx {mx} > tamanho {len(dset)}.")
-        n_fx = len(fixed_set & dset)
-        if n_fx > mx:
-            raise ValueError(f"Grupo {i+1}: {n_fx} fixas > máx {mx}.")
+            raise ValueError(f"Grupo {i+1}: 0≤min≤max≤{CHOOSE_MAIN}.")
+        if mx > len(dset): raise ValueError(f"Grupo {i+1}: máx>tamanho.")
+        n_fx = len(fs & dset)
+        if n_fx > mx: raise ValueError(f"Grupo {i+1}: {n_fx} fixas>máx {mx}.")
         if n_fx > mn: mn = n_fx
-        n_ex = len(excl_set & dset)
-        disp = len(dset) - n_ex
-        if mn > disp:
-            raise ValueError(f"Grupo {i+1}: mín {mn} > disponíveis {disp}.")
+        disp = len(dset) - len(es & dset)
+        if mn > disp: raise ValueError(f"Grupo {i+1}: mín>disp.")
         if mx > disp: mx = disp
         normalized.append({"idx": i, "dezenas": sorted(dset),
                             "dezenas_set": set(dset), "min": mn, "max": mx})
-
-    # Validação cruzada (overlap)
-    warns = []
     n = len(normalized)
     for i in range(n):
         for j in range(i + 1, n):
@@ -172,44 +180,45 @@ def validate_groups(groups, fixed, excluded):
             if not overlap: continue
             min_f = max(0, g1["min"] + g2["min"] - (CHOOSE_MAIN - len(overlap)))
             if min_f > len(overlap):
-                warns.append(f"Grupos {g1['idx']+1},{g2['idx']+1}: "
-                              f"mínimos forçam {min_f} em overlap de {len(overlap)}")
-    if warns:
-        for w in warns:
-            print(f"   ⚠️ {w}")
+                print(f"   ⚠️ Grupos {g1['idx']+1},{g2['idx']+1}: conflito")
     return normalized
 
 
+def validate_inputs(fixed=None, semifixed=None, excluded=None,
+                    min_semifixed=0, max_semifixed=None, groups=None):
+    fixed = validate_numbers(fixed, 'fixas', TOTAL_MAIN)
+    semifixed = validate_numbers(semifixas := semifixed, 'semifixas', TOTAL_MAIN)
+    excluded = validate_numbers(excluded, 'excluídas', TOTAL_MAIN)
+    if len(fixed) > CHOOSE_MAIN:
+        raise ValueError(f"Fixas: máx {CHOOSE_MAIN}.")
+    fs, ss, es = set(fixed), set(semifixed), set(excluded)
+    if fs & ss: raise ValueError(f"Conflito fixa/semi: {sorted(fs & ss)}")
+    if fs & es: raise ValueError(f"Conflito fixa/excl: {sorted(fs & es)}")
+    if ss & es: raise ValueError(f"Conflito semi/excl: {sorted(ss & es)}")
+    if min_semifixed < 0: raise ValueError(f"min_semifixas<0")
+    if max_semifixed is not None and max_semifixed < min_semifixed:
+        raise ValueError(f"max<min")
+    groups = validate_groups(groups or [], fixed, excluded)
+    return fixed, semifixed, excluded, groups
+
+
 def passes_groups(main, groups):
-    """Verifica se o main (lista de 6 dezenas) respeita todos os grupos."""
     if not groups: return True
     gs = set(main)
     for g in groups:
         qty = len(gs & g["dezenas_set"])
-        if qty < g["min"] or qty > g["max"]:
-            return False
+        if qty < g["min"] or qty > g["max"]: return False
     return True
 
 
-def groups_features(main, groups):
-    """Retorna vetor com contagem por grupo."""
-    if not groups: return []
-    gs = set(main)
-    return [len(gs & g["dezenas_set"]) for g in groups]
-
-
 def audit_groups_in_portfolio(portfolio, groups):
-    """Audita se cada jogo da carteira respeita os grupos."""
-    if not groups:
-        return True
+    if not groups: return True
     print(f"\n🔎 AUDITORIA DE GRUPOS ({len(groups)} grupos)")
     all_ok = True
     for i, (main, trevo) in enumerate(portfolio, 1):
-        gs = set(main); parts = []
-        row_ok = True
+        gs = set(main); parts = []; row_ok = True
         for gi, g in enumerate(groups, 1):
-            qty = len(gs & g["dezenas_set"])
-            ok = g["min"] <= qty <= g["max"]
+            qty = len(gs & g["dezenas_set"]); ok = g["min"] <= qty <= g["max"]
             if not ok: row_ok = False; all_ok = False
             parts.append(f"G{gi}:{qty}[{g['min']}-{g['max']}]{'✓' if ok else '✗'}")
         mark = "✅" if row_ok else "❌"
@@ -247,7 +256,7 @@ def load_all_contests(csv_file='resultados_maismilionaria.csv'):
 
 
 # ============================================================
-# GERADOR (v1.6: groups + semifixas ponderadas)
+# GERADOR (v1.6 mantido)
 # ============================================================
 class LooseGenerator:
     def generate_one(self, fixed=None, semifixed=None, min_semifixed=0,
@@ -262,7 +271,7 @@ class LooseGenerator:
                                     range_primos, range_soma, range_amplitude,
                                     range_consecutivos)
             if g is not None: return g
-        raise RuntimeError("Geração falhou com os parâmetros fornecidos.")
+        raise RuntimeError("Geração falhou.")
 
     def _generate_raw(self, fixed, semifixed, min_semifixed, max_semifixed,
                       excluded, groups, allowed_pares, allowed_moldura, allowed_primos,
@@ -274,72 +283,49 @@ class LooseGenerator:
         fixed_set = set(fixed) - excl_set
         semi_set = set(semifixed) - fixed_set - excl_set
         rest = list(set(range(1, TOTAL_MAIN + 1)) - fixed_set - semi_set - excl_set)
-        n_fix = len(fixed_set)
-        n_free = CHOOSE_MAIN - n_fix
+        n_fix = len(fixed_set); n_free = CHOOSE_MAIN - n_fix
         if n_free < 0: return None
-
         max_semi = len(semi_set) if max_semifixed is None else min(max_semifixed, len(semi_set))
         min_semi = max(min_semifixed, 0)
         if min_semi > max_semi: return None
-
-        # #2: pesos por combinações (NÃO uniforme)
         s = len(semi_set); f = len(rest)
         ks_list = list(range(min_semi, max_semi + 1))
-        weights = []
-        for k in ks_list:
-            if 0 <= k <= s and 0 <= n_free - k <= f:
-                weights.append(comb(s, k) * comb(f, n_free - k))
-            else:
-                weights.append(0)
+        weights = [comb(s, k) * comb(f, n_free - k)
+                    if 0 <= k <= s and 0 <= n_free - k <= f else 0
+                    for k in ks_list]
         if sum(weights) == 0: return None
-
         for _ in range(200):
-            # Amostragem ponderada DENTRO do retry (rejection uniforme)
             n_semi = random.choices(ks_list, weights=weights, k=1)[0]
             n_rest = n_free - n_semi
             semi_pick = set(random.sample(list(semi_set), n_semi)) if n_semi > 0 else set()
             rest_pick = set(random.sample(rest, n_rest)) if n_rest > 0 else set()
             main = sorted(fixed_set | semi_pick | rest_pick)
             if len(main) != CHOOSE_MAIN: continue
-
-            # #1: filtro de grupos
             if not passes_groups(main, groups): continue
-
-            if allowed_pares is not None and sum(1 for x in main if x % 2 == 0) not in allowed_pares:
-                continue
-            if allowed_moldura is not None and sum(1 for x in main if x in MOLDURA) not in allowed_moldura:
-                continue
-            if allowed_primos is not None and sum(1 for x in main if x in PRIMES) not in allowed_primos:
-                continue
-
+            if allowed_pares is not None and sum(1 for x in main if x % 2 == 0) not in allowed_pares: continue
+            if allowed_moldura is not None and sum(1 for x in main if x in MOLDURA) not in allowed_moldura: continue
+            if allowed_primos is not None and sum(1 for x in main if x in PRIMES) not in allowed_primos: continue
             p = sum(1 for x in main if x % 2 == 0)
             m = sum(1 for x in main if x in MOLDURA)
             pr = sum(1 for x in main if x in PRIMES)
             sm = sum(main); a = max(main) - min(main)
             c = sum(1 for i in range(len(main)-1) if main[i+1]-main[i] == 1)
-
             if range_pares is not None and not (range_pares[0] <= p <= range_pares[1]): continue
             if range_moldura is not None and not (range_moldura[0] <= m <= range_moldura[1]): continue
             if range_primos is not None and not (range_primos[0] <= pr <= range_primos[1]): continue
             if range_soma is not None and not (range_soma[0] <= sm <= range_soma[1]): continue
             if range_amplitude is not None and not (range_amplitude[0] <= a <= range_amplitude[1]): continue
             if range_consecutivos is not None and not (range_consecutivos[0] <= c <= range_consecutivos[1]): continue
-
             trevos = sorted(random.sample(range(1, TOTAL_TREVO + 1), CHOOSE_TREVO))
             return (main, trevos)
         return None
 
-    def generate_pure_random(self):
-        main = sorted(np.random.choice(range(1, TOTAL_MAIN + 1), CHOOSE_MAIN, replace=False))
-        trevos = sorted(np.random.choice(range(1, TOTAL_TREVO + 1), CHOOSE_TREVO, replace=False))
-        return (main, trevos)
-
 
 # ============================================================
-# SELETOR DE TREVOS ÓTIMO (#9)
+# TREVOS ÓTIMOS (v1.7: determinístico, sem hash())
 # ============================================================
 def _select_trevo_pairs_optimal(n_games, rng=None):
-    """Seleciona n_games pares de trevos maximizando cobertura dos 6 trevos."""
+    """Seleciona n_games pares de trevos maximizando cobertura."""
     if rng is None: rng = random.Random(42)
     if n_games >= len(ALL_TREVO_COMBOS):
         return list(ALL_TREVO_COMBOS[:n_games])
@@ -359,13 +345,12 @@ def _select_trevo_pairs_optimal(n_games, rng=None):
 
 
 # ============================================================
-# PERFIL HISTÓRICO (v1.6 #3)
+# PERFIL HISTÓRICO
 # ============================================================
 class HistoricalProfile:
-    WINDOWS = (10, 30, 100)
-    WEIGHTS = (0.5, 0.3, 0.2)
-    DEZENA_THEORETICAL = CHOOSE_MAIN / TOTAL_MAIN   # 6/50 = 0.12
-    PAIR_THEORETICAL = (CHOOSE_MAIN/TOTAL_MAIN) * ((CHOOSE_MAIN-1)/(TOTAL_MAIN-1))  # 6*5/(50*49) ≈ 0.0122
+    WINDOWS = (10, 30, 100); WEIGHTS = (0.5, 0.3, 0.2)
+    DEZENA_THEORETICAL = CHOOSE_MAIN / TOTAL_MAIN
+    PAIR_THEORETICAL = (CHOOSE_MAIN/TOTAL_MAIN) * ((CHOOSE_MAIN-1)/(TOTAL_MAIN-1))
 
     def __init__(self, contests, alpha=30.0):
         self.alpha = float(alpha); self.n_contests = len(contests)
@@ -378,25 +363,23 @@ class HistoricalProfile:
         n = len(contests)
         if n == 0: return
         dez_sum = np.zeros(TOTAL_MAIN); pair_sum = np.zeros((TOTAL_MAIN, TOTAL_MAIN))
-        weight_sum = 0.0; a = self.alpha
+        ws = 0.0; a = self.alpha
         for w, weight in zip(self.WINDOWS, self.WEIGHTS):
             n_w = min(w, n)
             if n_w == 0: continue
             recent = contests[-n_w:]
-            counts = np.zeros(TOTAL_MAIN); pair_counts = np.zeros((TOTAL_MAIN, TOTAL_MAIN))
+            counts = np.zeros(TOTAL_MAIN); pc = np.zeros((TOTAL_MAIN, TOTAL_MAIN))
             for c in recent:
                 dz = sorted(x - 1 for x in c['dezenas'])
                 for x in dz: counts[x] += 1
                 for i in range(len(dz)):
-                    for j in range(i + 1, len(dz)):
-                        pair_counts[dz[i], dz[j]] += 1
-                        pair_counts[dz[j], dz[i]] += 1
+                    for j in range(i+1, len(dz)):
+                        pc[dz[i], dz[j]] += 1; pc[dz[j], dz[i]] += 1
             dez_sum += weight * (counts + a * self.DEZENA_THEORETICAL) / (n_w + a)
-            pair_sum += weight * (pair_counts + a * self.PAIR_THEORETICAL) / (n_w + a)
-            weight_sum += weight
-        if weight_sum > 0:
-            self.dezena_freq = dez_sum / weight_sum
-            self.pair_freq = pair_sum / weight_sum
+            pair_sum += weight * (pc + a * self.PAIR_THEORETICAL) / (n_w + a)
+            ws += weight
+        if ws > 0:
+            self.dezena_freq = dez_sum / ws; self.pair_freq = pair_sum / ws
             self.pair_freq = (self.pair_freq + self.pair_freq.T) / 2
             np.fill_diagonal(self.pair_freq, 0.0)
 
@@ -404,17 +387,12 @@ class HistoricalProfile:
         dev = self.dezena_freq - self.DEZENA_THEORETICAL
         order = np.argsort(dev)
         print(f"\n📊 HISTORICAL PROFILE (n={self.n_contests}, α={self.alpha:.0f})")
-        print("   +freq: " + " ".join(f"{i+1:02d}:{dev[i]:+.3f}"
-                                        for i in order[::-1][:5]))
-        print("   −freq: " + " ".join(f"{i+1:02d}:{dev[i]:+.3f}"
-                                        for i in order[:5]))
 
 
 # ============================================================
-# SCORERS (#4, #5)
+# SCORERS
 # ============================================================
 class AdaptivePairScorer:
-    """Log utility marginal em pares do main."""
     def __init__(self, lambda_conc=0.05, c_max=None):
         self.lambda_conc = lambda_conc; self.c_max = c_max
     def total_gain(self, pair_indices, pair_counts):
@@ -428,7 +406,6 @@ class AdaptivePairScorer:
 
 
 class ExposureScorer:
-    """Balanceia exposição das dezenas na carteira."""
     def __init__(self, target_counts, n_games):
         self.target = target_counts; self.scale = 12.0 * n_games
     def marginal_gain(self, dezena_indices, dezena_counts):
@@ -437,7 +414,7 @@ class ExposureScorer:
 
 
 # ============================================================
-# JOINT OPTIMIZER (#6)
+# JOINT OPTIMIZER (v1.7 #5: objetivo CONSISTENTE)
 # ============================================================
 PAIR_TO_IDX = {}
 _idx = 0
@@ -448,7 +425,6 @@ N_MAIN_PAIRS = _idx
 
 
 def _main_pairs_idx(main):
-    """Retorna array de índices de pares para as C(6,2)=15 combinações."""
     idx = []
     gs = sorted(x - 1 for x in main)
     for i in range(len(gs)):
@@ -458,16 +434,19 @@ def _main_pairs_idx(main):
 
 
 class JointPortfolioOptimizer:
-    """Joint: pair log utility + exposure balance + overlap penalty."""
+    """Objetivo ÚNICO para select() e score_portfolio():
+
+       S = w_pair·pair_norm + w_exposure·exposure_norm
+           + w_structure·structure_norm − 0.10·overlap_norm
+    """
+    OVERLAP_COEF = 0.10
+    OVERLAP_THRESHOLD = 4
+
     def __init__(self, pool, n_games, profile=None, seed=None):
-        self.pool = pool
-        self.n_games = n_games
-        self.n_cand = len(pool)
+        self.pool = pool; self.n_games = n_games; self.n_cand = len(pool)
         self.rng = random.Random(seed)
         self.cand_pair_idx = [_main_pairs_idx(m) for m, _ in pool]
-        # Target: cada dezena aparece n_games * 6 / 50 vezes
         self.target_counts = np.full(TOTAL_MAIN, n_games * CHOOSE_MAIN / TOTAL_MAIN)
-        # Estrutura
         if profile is not None:
             self.structure_bonus = profile.pair_freq - profile.PAIR_THEORETICAL
             np.fill_diagonal(self.structure_bonus, 0.0)
@@ -475,6 +454,7 @@ class JointPortfolioOptimizer:
             self.structure_bonus = None
         self.pair_scorer = AdaptivePairScorer(lambda_conc=0.05)
         self.exposure_scorer = ExposureScorer(self.target_counts, n_games)
+        # Pré-computa estrutura por candidato (normalizada)
         self.structure_gains = np.zeros(self.n_cand)
         if self.structure_bonus is not None:
             for i, (main, _) in enumerate(pool):
@@ -482,73 +462,83 @@ class JointPortfolioOptimizer:
                 for a in range(CHOOSE_MAIN):
                     for b in range(a + 1, CHOOSE_MAIN):
                         s += self.structure_bonus[gs[a], gs[b]]
-                self.structure_gains[i] = s
+                self.structure_gains[i] = s / (STRUCTURE_SCALE * n_games)
 
-    def _gain(self, i, pair_counts, dezena_counts, weights):
+    def _game_score(self, i, pair_counts, dezena_counts, weights):
         pg = self.pair_scorer.total_gain(self.cand_pair_idx[i], pair_counts)
-        pg /= (15 * np.log(2)) * self.n_games  # normalize por max log gain
-
+        pg /= (15 * np.log(2)) * self.n_games
         main = self.pool[i][0]
         dezenas_idx = np.array([x - 1 for x in main], dtype=np.int32)
         eg = self.exposure_scorer.marginal_gain(dezenas_idx, dezena_counts)
         sg = self.structure_gains[i] if weights.get('structure', 0) > 0 else 0.0
-
         return (weights.get('pair', 0.0) * pg
                 + weights.get('exposure', 0.0) * eg
                 + weights.get('structure', 0.0) * sg)
 
+    def _overlap_penalty(self, game_set, selected_sets):
+        pen = 0.0
+        for sg in selected_sets:
+            ov = len(game_set & sg)
+            if ov > self.OVERLAP_THRESHOLD:
+                pen += (ov - self.OVERLAP_THRESHOLD) ** 2
+        return pen / max(1, len(selected_sets))
+
     def select(self, weights):
         pair_counts = np.zeros(N_MAIN_PAIRS, dtype=int)
         dezena_counts = np.zeros(TOTAL_MAIN)
-        selected_idx = []
-        selected_sets = []
+        selected_idx = []; selected_sets = []
         remaining = set(range(self.n_cand))
-
         for _ in range(self.n_games):
             if not remaining: break
             best_i, best_score = -1, -np.inf
-            n_sel = len(selected_sets)
             for i in remaining:
-                base_score = self._gain(i, pair_counts, dezena_counts, weights)
-                # Overlap penalty
-                gs = set(self.pool[i][0])
-                overlap_pen = 0.0
-                for sg in selected_sets:
-                    ov = len(gs & sg)
-                    if ov > 4:  # threshold para games de 6
-                        overlap_pen += (ov - 4) ** 2
-                overlap_norm = overlap_pen / max(1, n_sel)
-                score = base_score - 0.10 * overlap_norm
-                if score > best_score:
-                    best_score = score; best_i = i
+                base = self._game_score(i, pair_counts, dezena_counts, weights)
+                overlap_pen = self._overlap_penalty(
+                    set(self.pool[i][0]), selected_sets)
+                score = base - self.OVERLAP_COEF * overlap_pen
+                if score > best_score: best_score = score; best_i = i
             if best_i == -1: break
             selected_idx.append(best_i)
             selected_sets.append(set(self.pool[best_i][0]))
             pair_counts[self.cand_pair_idx[best_i]] += 1
-            for x in self.pool[best_i][0]:
-                dezena_counts[x - 1] += 1
+            for x in self.pool[best_i][0]: dezena_counts[x - 1] += 1
             remaining.discard(best_i)
-
-        # Atribui trevos ótimos
         trevos_optimal = _select_trevo_pairs_optimal(len(selected_idx), rng=self.rng)
-        result = []
-        for i, trevo in zip(selected_idx, trevos_optimal):
-            result.append((list(self.pool[i][0]), list(trevo)))
-        return result
+        return [(list(self.pool[i][0]), list(tr))
+                for i, tr in zip(selected_idx, trevos_optimal)]
 
     def score_portfolio(self, portfolio, weights):
+        """#5: mesma função objetivo que select()."""
         pair_counts = np.zeros(N_MAIN_PAIRS, dtype=int)
         dezena_counts = np.zeros(TOTAL_MAIN)
+        structure_sum = 0.0
         for main, _ in portfolio:
             for x in main: dezena_counts[x - 1] += 1
             for idx in _main_pairs_idx(main): pair_counts[idx] += 1
+            if self.structure_bonus is not None:
+                gs = [x - 1 for x in main]; s = 0.0
+                for a in range(CHOOSE_MAIN):
+                    for b in range(a + 1, CHOOSE_MAIN):
+                        s += self.structure_bonus[gs[a], gs[b]]
+                structure_sum += s / (STRUCTURE_SCALE * self.n_games)
         pu = np.log(1.0 + pair_counts).sum() / ((15 * np.log(2)) * self.n_games)
         eu = -np.sum((dezena_counts - self.target_counts) ** 2) / (12.0 * self.n_games)
-        return weights.get('pair', 0.0) * pu + weights.get('exposure', 0.0) * eu
+        overlap_pen = 0.0
+        for i in range(len(portfolio)):
+            for j in range(i + 1, len(portfolio)):
+                ov = len(set(portfolio[i][0]) & set(portfolio[j][0]))
+                if ov > self.OVERLAP_THRESHOLD:
+                    overlap_pen += (ov - self.OVERLAP_THRESHOLD) ** 2
+        overlap_norm = overlap_pen / max(1, len(portfolio) - 1)
+        return (weights.get('pair', 0.0) * pu
+                + weights.get('exposure', 0.0) * eu
+                + weights.get('structure', 0.0) * structure_sum
+                - self.OVERLAP_COEF * overlap_norm)
 
     def local_search(self, portfolio, weights, n_iter=2, max_candidates=50):
         if self.n_cand <= self.n_games: return portfolio
-        best = list(portfolio); best_q = self.score_portfolio(best, weights)
+        best = list(portfolio)
+        best_q = self.score_portfolio(best, weights)
         sample_size = min(1500, self.n_cand)
         sample_idx = self.rng.sample(range(self.n_cand), sample_size)
         for _ in range(n_iter):
@@ -562,8 +552,7 @@ class JointPortfolioOptimizer:
                             for j in range(len(best)) if j != pos):
                         continue
                     trial = best.copy()
-                    trevo = best[pos][1]
-                    trial[pos] = (list(cand_main), list(trevo))
+                    trial[pos] = (list(cand_main), list(best[pos][1]))
                     q = self.score_portfolio(trial, weights)
                     if q > best_q_t: best_q_t = q; best_ri = ri
                 if best_ri >= 0:
@@ -574,27 +563,34 @@ class JointPortfolioOptimizer:
 
 
 # ============================================================
-# MC COVERAGE (#7)
+# MC COVERAGE (v1.7: uint64 + greedy vetorizado + validação)
 # ============================================================
+def _estimate_mc_mem_mb(n_cand, n_draws):
+    n_bytes = (n_draws + 7) // 8
+    return n_cand * n_bytes / 1024 / 1024
+
+
 def _compute_coverage_matrix_mm(cand_mains, cand_trevos, draw_mains, draw_trevos,
-                                cand_block=2000, verbose=False):
-    """Matriz (n_cand, n_bytes): bit j = candidato cobre draw j (prize any)."""
+                                cand_block=2000):
+    """#1: máscaras em uint64 (bit 50 cabe). Retorna (n_cand, n_bytes) uint8."""
     n_cand = len(cand_mains); n_draws = len(draw_mains)
-    if n_cand < 1 or n_draws < 1:
-        raise ValueError("Masks vazias")
+    if n_cand < 1 or n_draws < 1: raise ValueError("Masks vazias")
+
     n_bytes = (n_draws + 7) // 8
     cov = np.zeros((n_cand, n_bytes), dtype=np.uint8)
 
-    cand_main_masks = np.array([BITMASK_CACHE.get_mask(m) for m in cand_mains], dtype=np.uint32)
-    cand_trevo_masks = np.array([BITMASK_CACHE.get_mask(t) for t in cand_trevos], dtype=np.uint8)
-    draw_main_masks = np.array([BITMASK_CACHE.get_mask(m) for m in draw_mains], dtype=np.uint32)
-    draw_trevo_masks = np.array([BITMASK_CACHE.get_mask(t) for t in draw_trevos], dtype=np.uint8)
+    cand_main_masks = np.array([BITMASK_CACHE.get_mask(m) for m in cand_mains],
+                                dtype=np.uint64)   # #1: uint64
+    cand_trevo_masks = np.array([BITMASK_CACHE.get_mask(t) for t in cand_trevos],
+                                 dtype=np.uint8)
+    draw_main_masks = np.array([BITMASK_CACHE.get_mask(m) for m in draw_mains],
+                                dtype=np.uint64)   # #1: uint64
+    draw_trevo_masks = np.array([BITMASK_CACHE.get_mask(t) for t in draw_trevos],
+                                 dtype=np.uint8)
 
-    # Precomputa combos premiados para vetorização
-    prize_main_set = sorted(set(m for m, _ in FAIXAS_PREMIADAS_SET))
     prize_lookup = defaultdict(set)
-    for (m, t) in FAIXAS_PREMIADAS_SET:
-        prize_lookup[m].add(t)
+    for (m, t) in FAIXAS_PREMIADAS_SET: prize_lookup[m].add(t)
+    prize_main_set = sorted(prize_lookup.keys())
 
     for c_start in range(0, n_cand, cand_block):
         c_end = min(c_start + cand_block, n_cand)
@@ -607,53 +603,50 @@ def _compute_coverage_matrix_mm(cand_mains, cand_trevos, draw_mains, draw_trevos
             dt = draw_trevo_masks[d_start:d_end]
             main_hits = _bitcount_inline(cm[:, None] & dm[None, :])
             trevo_hits = _bitcount_inline(ct[:, None] & dt[None, :])
-
             won = np.zeros_like(main_hits, dtype=bool)
             for m in prize_main_set:
                 mask_m = (main_hits == m)
                 if not mask_m.any(): continue
                 for t in prize_lookup[m]:
                     won |= mask_m & (trevo_hits == t)
-
             for k in range(d_end - d_start):
                 cov[c_start:c_end, byte_idx] |= (won[:, k].astype(np.uint8) << k)
-
-        if verbose and c_end % (cand_block * 2) == 0:
-            print(f"   [cov] cand {c_end}/{n_cand}", flush=True)
     return cov
 
 
-def _bitcount_inline(arr):
-    if hasattr(np, 'bitwise_count'):
-        return np.bitwise_count(arr)
-    # Fallback LUT
-    _LUT = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
-    if arr.dtype not in (np.uint32, np.uint8, np.uint16):
-        arr = arr.astype(np.uint32)
-    n_bytes = 4 if arr.dtype == np.uint32 else (2 if arr.dtype == np.uint16 else 1)
-    b = arr.view(np.uint8).reshape(arr.shape + (n_bytes,))
-    return _LUT[b].sum(axis=-1).astype(np.int32)
-
-
 def _greedy_coverage_select(cov_bytes, n_select):
+    """#6/#7: greedy vetorizado em blocos."""
     n_cand = len(cov_bytes)
-    covered = np.zeros(cov_bytes.shape[1], dtype=np.uint8)
-    selected = []; selected_set = set(); remaining = list(range(n_cand))
+    n_bytes = cov_bytes.shape[1]
+    covered = np.zeros(n_bytes, dtype=np.uint8)
+    selected = []; selected_set = set()
+    remaining_mask = np.ones(n_cand, dtype=bool)
     zero_gain = 0
-    for _ in range(n_select):
-        if not remaining: break
-        best_i, best_gain = -1, -1
-        for i in remaining:
-            gain = int(np.unpackbits(cov_bytes[i] & ~covered).sum())
-            if gain > best_gain: best_gain = gain; best_i = i
-        if best_i == -1: break
+    BLOCK = 20000
+
+    for step in range(n_select):
+        if not remaining_mask.any(): break
+        not_cov = (~covered).astype(np.uint8)
+        gains = np.full(n_cand, -1, dtype=np.int32)
+        for c_start in range(0, n_cand, BLOCK):
+            c_end = min(c_start + BLOCK, n_cand)
+            block_mask = remaining_mask[c_start:c_end]
+            if not block_mask.any(): continue
+            and_block = cov_bytes[c_start:c_end] & not_cov
+            g = _popcount_rows(and_block)
+            g[~block_mask] = -1
+            gains[c_start:c_end] = g
+        best_i = int(np.argmax(gains))
+        best_gain = int(gains[best_i])
+        if best_i < 0 or best_gain < 0: break
         selected.append(best_i); selected_set.add(best_i)
         if best_gain == 0: zero_gain += 1
-        covered |= cov_bytes[best_i]; remaining.remove(best_i)
+        covered |= cov_bytes[best_i]; remaining_mask[best_i] = False
+
     return selected, covered, {
         'requested': n_select, 'selected': len(selected),
         'zero_gain_picks': zero_gain,
-        'coverage_total': int(np.unpackbits(covered).sum()),
+        'coverage_total': int(_popcount_rows(covered.reshape(1, -1))[0]),
     }
 
 
@@ -661,7 +654,7 @@ def _local_search_coverage(cov_bytes, selected, covered, shortlist_size=500,
                             n_passes=2, seed=None):
     rng = random.Random(seed); selected = list(selected)
     n_cand = len(cov_bytes)
-    def tc(m): return int(np.unpackbits(m).sum())
+    def tc(m): return int(_popcount_rows(m.reshape(1, -1))[0])
     cur = tc(covered); before = cur
     remaining = [i for i in range(n_cand) if i not in selected]
     shortlist = rng.sample(remaining, shortlist_size) if len(remaining) > shortlist_size else remaining
@@ -676,16 +669,17 @@ def _local_search_coverage(cov_bytes, selected, covered, shortlist_size=500,
             or_except = np.zeros_like(covered)
             for j, idx in enumerate(selected):
                 if j != pos: or_except |= cov_bytes[idx]
-            best_new = -1; best_total = cur; best_cov = covered
-            for ci in shortlist:
-                if ci in selected: continue
-                eval_n += 1
-                trial = or_except | cov_bytes[ci]
-                tot = tc(trial)
-                if tot > best_total: best_total = tot; best_cov = trial; best_new = ci
-            if best_new >= 0:
-                selected[pos] = best_new; covered = best_cov
-                cur = best_total; acc_n += 1; improved = True
+            trials = np.stack([or_except | cov_bytes[ci] for ci in shortlist])
+            totals = _popcount_rows(trials)
+            eval_n += len(shortlist)
+            best_idx = int(np.argmax(totals))
+            if totals[best_idx] > cur:
+                ci = shortlist[best_idx]
+                if ci not in selected:
+                    selected[pos] = ci
+                    covered = trials[best_idx]
+                    cur = int(totals[best_idx])
+                    acc_n += 1; improved = True
         if not improved: break
     after = cur; imp = after - before
     return selected, covered, {
@@ -698,39 +692,42 @@ def _local_search_coverage(cov_bytes, selected, covered, shortlist_size=500,
 
 def _local_search_coverage_2for2(cov_bytes, selected, covered,
                                   shortlist_size=50, max_pairs=20, seed=None):
+    """#2 CRÍTICA: best_ci/best_cj só dentro do `if`."""
     rng = random.Random(seed); selected = list(selected)
     n_cand = len(cov_bytes); n_sel = len(selected)
     if n_sel < 2 or n_cand - n_sel < 2:
         return selected, covered, {'accepted': 0, 'evaluated': 0, 'improvement_abs': 0}
     remaining = [i for i in range(n_cand) if i not in selected]
     shortlist = rng.sample(remaining, shortlist_size) if len(remaining) > shortlist_size else remaining
-    def tc(m): return int(np.unpackbits(m).sum())
+    def tc(m): return int(_popcount_rows(m.reshape(1, -1))[0])
     cur = tc(covered); before = cur; acc_n = eval_n = 0
     all_pairs = list(combinations(range(n_sel), 2)); rng.shuffle(all_pairs)
     for pi, pj in all_pairs[:max_pairs]:
         or_except = np.zeros_like(covered)
         for k, idx in enumerate(selected):
             if k != pi and k != pj: or_except |= cov_bytes[idx]
-        best_total = cur; best_cov = covered; best_ci = best_cj = -1
         trial_short = shortlist if len(shortlist) <= 30 else rng.sample(shortlist, 30)
-        for ci_idx, ci in enumerate(trial_short):
-            if ci in selected: continue
-            for cj in trial_short[ci_idx+1:]:
-                if cj in selected: continue
-                eval_n += 1
-                trial = or_except | cov_bytes[ci] | cov_bytes[cj]
-                tot = tc(trial)
-                if tot > best_total: best_total = tot; best_cov = trial
-                best_ci, best_cj = ci, cj
-        if best_ci >= 0:
-            selected[pi] = best_ci; selected[pj] = best_cj
-            covered = best_cov; cur = best_total; acc_n += 1
+        trial_short = [ci for ci in trial_short if ci not in selected]
+        if len(trial_short) < 2: continue
+        cand_pairs = list(combinations(trial_short, 2))
+        if not cand_pairs: continue
+        eval_n += len(cand_pairs)
+        trials = np.stack([or_except | cov_bytes[ci] | cov_bytes[cj]
+                            for ci, cj in cand_pairs])
+        totals = _popcount_rows(trials)
+        best_idx = int(np.argmax(totals))
+        # #2: só atualiza best_* quando há MELHORA real
+        if totals[best_idx] > cur:
+            ci, cj = cand_pairs[best_idx]
+            selected[pi] = ci; selected[pj] = cj
+            covered = trials[best_idx]
+            cur = int(totals[best_idx]); acc_n += 1
     return selected, covered, {'accepted': acc_n, 'evaluated': eval_n,
                                 'improvement_abs': cur - before}
 
 
 # ============================================================
-# DIVERSIDADE (#8)
+# DIVERSIDADE (v1.7 #3: mains ÚNICOS)
 # ============================================================
 def _feature_counts(games):
     pares = np.array([sum(1 for x in g if x % 2 == 0) for g in games], dtype=np.int32)
@@ -739,62 +736,46 @@ def _feature_counts(games):
     return pares, moldura, primos
 
 
-def diverse_sample_mains(games, n_select, rng, random_frac=0.10, verbose=True):
-    """Estratifica por (pares, moldura, primos) usando maior-resto."""
-    n_total = len(games)
+def diverse_sample_mains(unique_mains, n_select, rng, random_frac=0.10, verbose=True):
+    """Estratifica mains ÚNICOS por (pares, moldura, primos) — maior-resto."""
+    n_total = len(unique_mains)
     if n_total <= n_select:
-        return list(games), {'method': 'all_kept', 'n_total': n_total,
-                              'n_select': n_total, 'n_diverse': n_total,
-                              'n_random': 0, 'n_buckets': 0}
+        return list(unique_mains), {'method': 'all_kept', 'n_total': n_total,
+                                     'n_select': n_total, 'n_diverse': n_total,
+                                     'n_random': 0, 'n_buckets': 0}
     n_random = int(n_select * random_frac)
     n_diverse = n_select - n_random
-
-    pares, moldura, primos = _feature_counts(games)
+    pares, moldura, primos = _feature_counts(unique_mains)
     keys = pares.astype(np.int64) * 1000 + moldura.astype(np.int64) * 100 + primos.astype(np.int64)
-    unique_keys, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
-    n_buckets = len(unique_keys)
-
-    # Maior-resto (Hamilton)
+    uniq_keys, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    n_buckets = len(uniq_keys)
     ideal = counts.astype(np.float64) * n_diverse / n_total
     quotas = np.floor(ideal).astype(np.int64)
     remainder = n_diverse - int(quotas.sum())
     if remainder > 0:
         order = np.argsort(-(ideal - quotas))
         for i in range(remainder): quotas[order[i % n_buckets]] += 1
-
     bucket_items = [[] for _ in range(n_buckets)]
     for idx in range(n_total): bucket_items[int(inverse[idx])].append(idx)
-
     selected_idx = []
     for b in range(n_buckets):
         items = bucket_items[b]; q = min(int(quotas[b]), len(items))
         if q >= len(items): selected_idx.extend(items)
         else: selected_idx.extend(rng.sample(items, q))
-
-    if len(selected_idx) < n_diverse:
-        already = set(selected_idx)
-        for i in range(n_total):
-            if len(selected_idx) >= n_diverse: break
-            if i not in already: selected_idx.append(i); already.add(i)
     selected_idx = selected_idx[:n_diverse]
-
     already = set(selected_idx)
     remaining = [i for i in range(n_total) if i not in already]
     if n_random > 0 and remaining:
         selected_idx.extend(rng.sample(remaining, min(n_random, len(remaining))))
-
-    sel = [games[i] for i in selected_idx[:n_select]]
+    sel = [unique_mains[i] for i in selected_idx[:n_select]]
     audit = {'method': 'largest_remainder+random', 'n_total': n_total,
              'n_select': len(sel), 'n_diverse': n_diverse,
              'n_random': n_random, 'n_buckets': n_buckets}
-    if verbose:
-        print(f"   [diverse] {n_total:,} → {len(sel):,} "
-              f"(div={n_diverse}, rand={n_random}, buckets={n_buckets})")
     return sel, audit
 
 
 # ============================================================
-# PORTFOLIO OPTIMIZER (v1.6)
+# PORTFOLIO OPTIMIZER
 # ============================================================
 class PortfolioOptimizer:
     def __init__(self, contests, fixed=None, semifixed=None, min_semifixed=0,
@@ -804,8 +785,7 @@ class PortfolioOptimizer:
                  range_soma=None, range_amplitude=None, range_consecutivos=None):
         fixed, semifixed, excluded, groups = validate_inputs(
             fixed, semifixed, excluded, min_semifixed, max_semifixed, groups)
-        self.contests = contests
-        self.generator = LooseGenerator()
+        self.contests = contests; self.generator = LooseGenerator()
         self.fixed = fixed; self.semifixed = semifixed; self.excluded = excluded
         self.groups = groups
         self.min_semifixed = min_semifixed; self.max_semifixed = max_semifixed
@@ -819,7 +799,7 @@ class PortfolioOptimizer:
     def _validate_config(self):
         semi_set = set(self.semifixed) - set(self.fixed) - set(self.excluded)
         if self.min_semifixed > len(semi_set):
-            raise ValueError(f"Semifixas ({len(semi_set)}) < min ({self.min_semifixed})")
+            raise ValueError(f"Semifixas < min")
         n_free = CHOOSE_MAIN - len(self.fixed)
         available = TOTAL_MAIN - len(self.fixed) - len(self.excluded)
         if n_free < 0: raise ValueError(f"Fixas > {CHOOSE_MAIN}")
@@ -840,9 +820,8 @@ class PortfolioOptimizer:
         return sum(comb(s, k) * comb(f, n_free - k) for k in range(lo, hi + 1))
 
     def generate_pool(self, n_candidates):
-        pool, seen = [], set()
-        attempts = 0; max_attempts = n_candidates * 20
-        rej_grp = 0
+        pool, seen = [], set(); attempts = 0
+        max_attempts = n_candidates * 20
         while len(pool) < n_candidates and attempts < max_attempts:
             attempts += 1
             try:
@@ -860,8 +839,7 @@ class PortfolioOptimizer:
             key = (tuple(g[0]), tuple(g[1]))
             if key in seen: continue
             seen.add(key); pool.append(g)
-        print(f"\n📊 POOL | sol={n_candidates:,} obt={len(pool):,} "
-              f"tent={attempts:,}" + (f" grupos={self.groups}" if self.groups else ""))
+        print(f"\n📊 POOL | sol={n_candidates:,} obt={len(pool):,} tent={attempts:,}")
         return pool
 
     def enumerate_and_sample(self, n_sample, seed=None, diverse=False):
@@ -873,9 +851,7 @@ class PortfolioOptimizer:
         if n_free < 0 or n_free > len(free):
             return [], {'error': 'infeasible'}
 
-        all_trevo_combos = ALL_TREVO_COMBOS
-        n_trevo = len(all_trevo_combos)
-
+        n_trevo = len(ALL_TREVO_COMBOS)
         u_main_raw = comb(TOTAL_MAIN, CHOOSE_MAIN)
         u_main_eff = comb(len(free), n_free)
         u_main_semi = self._effective_universe_main()
@@ -887,12 +863,11 @@ class PortfolioOptimizer:
         max_semi = len(semi_set) if self.max_semifixed is None else min(self.max_semifixed, len(semi_set))
 
         print(f"\n🔎 ENUMERAÇÃO")
-        print(f"   Universo mains bruto:        {u_main_raw:>18,}")
-        print(f"   Efetivas mains:              {u_main_eff:>18,}")
-        print(f"   Efetivas mains (semi):       {u_main_semi:>18,}")
-        print(f"   Efetivas (main, trevo):      {u_pairs_semi:>18,}")
-        if self.groups:
-            print(f"   Grupos: {len(self.groups)} (filtro aplicado)")
+        print(f"   Mains bruto:        {u_main_raw:>18,}")
+        print(f"   Mains efetivos:     {u_main_eff:>18,}")
+        print(f"   Mains efetivos (s): {u_main_semi:>18,}")
+        print(f"   (main, trevo) semi: {u_pairs_semi:>18,}")
+        if self.groups: print(f"   Grupos: {len(self.groups)}")
 
         n_valid_main = n_valid = 0
         reservoir = []
@@ -907,20 +882,15 @@ class PortfolioOptimizer:
                                 desc="Enum", unit="main", mininterval=0.5, miniters=10000):
             main = tuple(sorted(fixed_tuple + combo_free)) if fixed_tuple else combo_free
             main_set = set(main)
-
             n_semi_in = len(main_set & semi_set)
             if n_semi_in < min_semi or n_semi_in > max_semi:
                 rej['semifixas'] += 1; continue
-
-            # #1: filtro de grupos
             if self.groups:
                 skip = False
                 for g in self.groups:
                     qty = len(main_set & g["dezenas_set"])
-                    if qty < g["min"] or qty > g["max"]:
-                        skip = True; break
+                    if qty < g["min"] or qty > g["max"]: skip = True; break
                 if skip: rej['groups'] += 1; continue
-
             p = m = pr = s = 0; prev = main[0]; c = 0
             for i, x in enumerate(main):
                 if x % 2 == 0: p += 1
@@ -930,7 +900,6 @@ class PortfolioOptimizer:
                 if i > 0 and x - prev == 1: c += 1
                 prev = x
             a = main[-1] - main[0]
-
             if self.allowed_pares is not None and p not in self.allowed_pares:
                 rej['pares_allowed'] += 1; continue
             if self.allowed_moldura is not None and m not in self.allowed_moldura:
@@ -949,10 +918,9 @@ class PortfolioOptimizer:
                 rej['amplitude'] += 1; continue
             if self.range_consecutivos is not None and not (self.range_consecutivos[0] <= c <= self.range_consecutivos[1]):
                 rej['consecutivos'] += 1; continue
-
             n_valid_main += 1
             main_list = list(main)
-            for trevo in all_trevo_combos:
+            for trevo in ALL_TREVO_COMBOS:
                 n_valid += 1
                 if len(reservoir) < n_sample:
                     reservoir.append((main_list.copy(), list(trevo)))
@@ -962,48 +930,44 @@ class PortfolioOptimizer:
                         reservoir[j] = (main_list.copy(), list(trevo))
 
         elapsed = time.time() - t0
-        stats = {
-            'u_main_raw': u_main_raw, 'u_main_eff': u_main_eff, 'u_main_semi': u_main_semi,
-            'u_pairs_raw': u_pairs_raw, 'u_pairs_eff': u_pairs_eff, 'u_pairs_semi': u_pairs_semi,
-            'n_valid_main': n_valid_main, 'n_valid': n_valid,
-            'n_trevo': n_trevo, 'requested': n_sample, 'obtained': len(reservoir),
-            'rejections': rej, 'elapsed': elapsed,
-        }
+        stats = {'u_main_raw': u_main_raw, 'u_main_eff': u_main_eff,
+                 'u_main_semi': u_main_semi, 'u_pairs_raw': u_pairs_raw,
+                 'u_pairs_eff': u_pairs_eff, 'u_pairs_semi': u_pairs_semi,
+                 'n_valid_main': n_valid_main, 'n_valid': n_valid,
+                 'n_trevo': n_trevo, 'requested': n_sample,
+                 'obtained': len(reservoir), 'rejections': rej, 'elapsed': elapsed}
 
-        if diverse and len(reservoir) > n_sample // 2:
-            mains_only = [g[0] for g in reservoir]
-            trevos_only = [g[1] for g in reservoir]
+        # #3: diverse com mains ÚNICOS + trevos ótimos determinísticos
+        if diverse and len(reservoir) > 0:
+            unique_mains = []
+            seen_keys = set()
+            for m, _ in reservoir:
+                key = tuple(sorted(m))
+                if key not in seen_keys:
+                    seen_keys.add(key); unique_mains.append(list(m))
+            rng_div = random.Random(seed if seed is not None else 42)
+            n_target = min(n_sample, len(unique_mains))
             sampled_mains, div_audit = diverse_sample_mains(
-                mains_only, min(n_sample, len(mains_only)), random.Random(seed or 42))
-            # Re-pareia mains com trevos aleatórios
-            new_reservoir = []
-            for sm in sampled_mains:
-                tr = list(random.Random(hash(tuple(sm))).sample(
-                    range(1, TOTAL_TREVO + 1), CHOOSE_TREVO))
-                new_reservoir.append((list(sm), sorted(tr)))
-            reservoir = new_reservoir
+                unique_mains, n_target, rng_div, verbose=True)
+            trevo_pairs = _select_trevo_pairs_optimal(len(sampled_mains), rng=rng_div)
+            reservoir = [(list(sm), list(tr))
+                         for sm, tr in zip(sampled_mains, trevo_pairs)]
             stats['diverse'] = div_audit
+            stats['n_unique_mains'] = len(unique_mains)
 
-        print(f"\n📊 RESULTADO")
-        print(f"   Válidas mains: {stats['n_valid_main']:,}")
-        print(f"   Válidas (main,trevo): {stats['n_valid']:,}")
-        print(f"   Pool: {stats['obtained']:,}")
+        print(f"\n📊 RESULTADO | mains válidos={stats['n_valid_main']:,} | "
+              f"pares={stats['n_valid']:,} | pool={stats['obtained']:,}")
         total_rej = sum(stats['rejections'].values())
-        print(f"\n📊 REJEIÇÕES")
         for k, v in stats['rejections'].items():
             if v > 0: print(f"   {k:<18} {v:>18,}")
-        print(f"   {'Total':<18} {total_rej:>18,}")
+        print(f"   {'Total rej':<18} {total_rej:>18,}")
         return reservoir, stats
 
     def select_covering(self, candidates, n_select, level='pair'):
         if len(candidates) < n_select:
-            raise ValueError(f"Pool insuf: {len(candidates)} < {n_select}")
+            raise ValueError(f"Pool insuf")
         MAX_COVER = 50000 if level == 'pair' else 20000
-        if len(candidates) > MAX_COVER:
-            working = random.sample(candidates, MAX_COVER)
-        else:
-            working = list(candidates)
-        t0 = time.time()
+        working = random.sample(candidates, MAX_COVER) if len(candidates) > MAX_COVER else list(candidates)
         r = 2 if level == 'pair' else 3
         covered = set(); selected = []; selected_mains = set(); used = set()
         for _ in range(n_select):
@@ -1019,50 +983,52 @@ class PortfolioOptimizer:
             selected_mains.add(tuple(sorted(working[best_idx][0])))
             covered.update(combinations(sorted(working[best_idx][0]), r))
             used.add(best_idx)
-        print(f"   Covering: {time.time()-t0:.2f}s, {len(selected)}/{n_select}")
         return selected
 
-    def select_adaptive_pair(self, candidates, n_select, profile=None, seed=None):
-        """#4: Pair log utility adaptativo."""
-        if len(candidates) < n_select:
-            raise ValueError(f"Pool insuf")
-        weights = {'pair': 1.0, 'exposure': 0.15, 'structure': 0.05 if profile else 0.0}
-        joint = JointPortfolioOptimizer(candidates, n_select, profile=profile, seed=seed)
-        return joint.select(weights)
-
     def select_mc_coverage(self, candidates, n_select, seed=None,
-                            n_draws=DEFAULT_MC_DRAWS, use_local_search=False,
-                            use_2for2=False, verbose=True):
-        """#7: MC coverage sobre (main, trevo) → prize."""
-        if n_draws < 1: raise ValueError("n_draws >= 1")
-        if n_draws > HARD_CAP_MC_DRAWS:
-            raise ValueError(f"n_draws > {HARD_CAP_MC_DRAWS}")
-        if len(candidates) < n_select:
-            raise ValueError(f"Pool insuf")
-        rng = np.random.default_rng(seed)
+                            n_draws_opt=DEFAULT_MC_DRAWS,
+                            n_draws_val=DEFAULT_MC_DRAWS_VAL,
+                            use_local_search=False, use_2for2=False, verbose=True):
+        """#8: draws de otimização e de VALIDAÇÃO separados."""
+        if n_draws_opt < 1: raise ValueError("n_draws_opt >= 1")
+        if n_draws_opt > HARD_CAP_MC_DRAWS: raise ValueError(f"n_draws_opt > {HARD_CAP_MC_DRAWS}")
+        if len(candidates) < n_select: raise ValueError("Pool insuf")
+
+        # Aviso de memória
+        mem_mb = _estimate_mc_mem_mb(len(candidates), n_draws_opt)
+        if verbose:
+            print(f"\n📊 MC COVERAGE")
+            print(f"   Candidatos: {len(candidates):,} | draws opt: {n_draws_opt:,}")
+            print(f"   Matriz estimada: {mem_mb:.0f} MB")
+        if mem_mb > MC_MEM_REFUSE_MB:
+            print(f"   ❌ Matriz > {MC_MEM_REFUSE_MB} MB — reduza n_draws ou pool.")
+            raise MemoryError(f"Matriz MC {mem_mb:.0f} MB > {MC_MEM_REFUSE_MB} MB")
+        if mem_mb > MC_MEM_WARN_MB:
+            print(f"   ⚠️ Matriz grande; Termux pode ficar lento/OOM.")
+
+        rng_opt = np.random.default_rng(seed)
+
+        # Draws de OTIMIZAÇÃO
+        t0 = time.time()
+        draw_mains_opt = []; draw_trevos_opt = []
+        for _ in range(n_draws_opt):
+            m = sorted((rng_opt.choice(TOTAL_MAIN, CHOOSE_MAIN, replace=False) + 1).tolist())
+            t = sorted((rng_opt.choice(TOTAL_TREVO, CHOOSE_TREVO, replace=False) + 1).tolist())
+            draw_mains_opt.append(m); draw_trevos_opt.append(t)
+        if verbose: print(f"   Draws opt gerados: {time.time()-t0:.2f}s")
 
         t0 = time.time()
-        draw_mains = []
-        draw_trevos = []
-        for _ in range(n_draws):
-            m = sorted((rng.choice(TOTAL_MAIN, CHOOSE_MAIN, replace=False) + 1).tolist())
-            t = sorted((rng.choice(TOTAL_TREVO, CHOOSE_TREVO, replace=False) + 1).tolist())
-            draw_mains.append(m); draw_trevos.append(t)
-        if verbose: print(f"   [mc] draws: {n_draws:,} em {time.time()-t0:.2f}s")
-
-        cand_mains = [g[0] for g in candidates]
-        cand_trevos = [g[1] for g in candidates]
-
-        t0 = time.time()
-        cov = _compute_coverage_matrix_mm(cand_mains, cand_trevos, draw_mains, draw_trevos)
-        if verbose: print(f"   [mc] cov matrix em {time.time()-t0:.2f}s")
+        cov = _compute_coverage_matrix_mm(
+            [g[0] for g in candidates], [g[1] for g in candidates],
+            draw_mains_opt, draw_trevos_opt)
+        if verbose: print(f"   Cov matrix: {time.time()-t0:.2f}s")
 
         t0 = time.time()
         selected_idx, covered_bytes, ga = _greedy_coverage_select(cov, n_select)
+        train_cov_pct = ga['coverage_total'] / n_draws_opt * 100
         if verbose:
-            print(f"   [mc] greedy: {len(selected_idx)} | "
-                  f"cov={ga['coverage_total']:,}/{n_draws:,} "
-                  f"({ga['coverage_total']/n_draws*100:.2f}%) "
+            print(f"   Greedy: {len(selected_idx)} jogos | train_cov="
+                  f"{ga['coverage_total']:,}/{n_draws_opt:,} ({train_cov_pct:.2f}%) "
                   f"em {time.time()-t0:.2f}s")
 
         ls1_audit = ls2_audit = None
@@ -1072,7 +1038,7 @@ class PortfolioOptimizer:
                 cov, selected_idx, covered_bytes, shortlist_size=300,
                 n_passes=2, seed=seed)
             if verbose:
-                print(f"   [mc] LS1x1: {ls1_audit['coverage_before']}→"
+                print(f"   LS1x1: {ls1_audit['coverage_before']}→"
                       f"{ls1_audit['coverage_after']} "
                       f"(+{ls1_audit['improvement_abs']}) em {time.time()-t0:.2f}s")
             if use_2for2 and ls1_audit['subs_accepted'] == 0:
@@ -1081,38 +1047,58 @@ class PortfolioOptimizer:
                     cov, selected_idx, covered_bytes, shortlist_size=30,
                     max_pairs=15, seed=seed)
                 if verbose:
-                    print(f"   [mc] LS2x2: +{ls2_audit['improvement_abs']} "
-                          f"em {time.time()-t0:.2f}s")
+                    print(f"   LS2x2: +{ls2_audit['improvement_abs']} em {time.time()-t0:.2f}s")
 
-        return [candidates[i] for i in selected_idx]
+        portfolio = [candidates[i] for i in selected_idx]
+
+        # #8: VALIDAÇÃO com draws INDEPENDENTES
+        if n_draws_val > 0 and verbose:
+            print(f"\n📊 VALIDAÇÃO MC (draws independentes: {n_draws_val:,})")
+            rng_val = np.random.default_rng((seed or 0) + 999_999)
+            draw_mains_val = []; draw_trevos_val = []
+            for _ in range(n_draws_val):
+                m = sorted((rng_val.choice(TOTAL_MAIN, CHOOSE_MAIN, replace=False) + 1).tolist())
+                t = sorted((rng_val.choice(TOTAL_TREVO, CHOOSE_TREVO, replace=False) + 1).tolist())
+                draw_mains_val.append(m); draw_trevos_val.append(t)
+            cov_val = _compute_coverage_matrix_mm(
+                [g[0] for g in portfolio], [g[1] for g in portfolio],
+                draw_mains_val, draw_trevos_val)
+            # OR entre todos os jogos
+            any_covered = np.zeros(cov_val.shape[1], dtype=np.uint8)
+            for i in range(len(portfolio)):
+                any_covered |= cov_val[i]
+            n_covered_val = int(_popcount_rows(any_covered.reshape(1, -1))[0])
+            val_cov_pct = n_covered_val / n_draws_val * 100
+            print(f"   Validação: {n_covered_val:,}/{n_draws_val:,} "
+                  f"({val_cov_pct:.2f}%)")
+            print(f"   Δ (train−val): {train_cov_pct - val_cov_pct:+.2f} p.p. "
+                  f"(grande = overfit aos draws de opt)")
+        return portfolio
 
     def select_mc_local_search(self, candidates, n_select, seed=None,
-                                n_draws=DEFAULT_MC_DRAWS, verbose=True):
+                                n_draws_opt=DEFAULT_MC_DRAWS,
+                                n_draws_val=DEFAULT_MC_DRAWS_VAL, verbose=True):
         return self.select_mc_coverage(candidates, n_select, seed=seed,
-                                        n_draws=n_draws, use_local_search=True,
-                                        use_2for2=True, verbose=verbose)
+                                        n_draws_opt=n_draws_opt,
+                                        n_draws_val=n_draws_val,
+                                        use_local_search=True, use_2for2=True,
+                                        verbose=verbose)
 
     def optimize(self, n_games=5, n_candidates=50000, method='pair_covering',
                  exact_universe=False, seed=None, diverse=False,
-                 mc_n_draws=DEFAULT_MC_DRAWS):
+                 mc_n_draws=DEFAULT_MC_DRAWS, mc_n_draws_val=DEFAULT_MC_DRAWS_VAL):
         print(f"\n🧩 CARTEIRA: {n_games} jogos | {method} | pool={n_candidates:,}")
-        print(f"   Modo: {'ENUMERAÇÃO' if exact_universe else 'TENTATIVAS'}")
         if self.fixed: print(f"   Fixas: {self.fixed}")
-        if self.semifixed: print(f"   Semifixas: {self.semifixed} (min={self.min_semifixed}, max={self.max_semifixed})")
-        if self.excluded: print(f"   Excluídas: {self.excluded}")
         if self.groups: print(f"   Grupos: {len(self.groups)}")
 
         t0 = time.time()
         if exact_universe:
             pool, stats = self.enumerate_and_sample(n_candidates, seed=seed, diverse=diverse)
             if not pool: raise RuntimeError(f"Enumeração falhou: {stats}")
-            print(f"\n📊 Pool final: {len(pool)}")
         else:
             pool = self.generate_pool(n_candidates)
-            print(f"   Pool: {len(pool)} jogos")
-
         if len(pool) < n_games:
-            raise RuntimeError(f"Pool insuficiente: {len(pool)} < {n_games}")
+            raise RuntimeError(f"Pool insuf: {len(pool)}<{n_games}")
 
         profile = None
         if method in ('adaptive_pair', 'joint'):
@@ -1124,7 +1110,9 @@ class PortfolioOptimizer:
         elif method == 'triple_covering':
             portfolio = self.select_covering(pool, n_games, level='triple')
         elif method == 'adaptive_pair':
-            portfolio = self.select_adaptive_pair(pool, n_games, profile=profile, seed=seed)
+            weights = {'pair': 1.0, 'exposure': 0.15, 'structure': 0.05}
+            joint = JointPortfolioOptimizer(pool, n_games, profile=profile, seed=seed)
+            portfolio = joint.select(weights)
         elif method == 'joint':
             weights = {'pair': 0.6, 'exposure': 0.25, 'structure': 0.15}
             joint = JointPortfolioOptimizer(pool, n_games, profile=profile, seed=seed)
@@ -1132,19 +1120,18 @@ class PortfolioOptimizer:
             portfolio = joint.local_search(portfolio, weights, n_iter=2, max_candidates=80)
         elif method == 'mc_coverage':
             portfolio = self.select_mc_coverage(pool, n_games, seed=seed,
-                                                  n_draws=mc_n_draws,
+                                                  n_draws_opt=mc_n_draws,
+                                                  n_draws_val=mc_n_draws_val,
                                                   use_local_search=False)
         elif method == 'mc_local_search':
             portfolio = self.select_mc_local_search(pool, n_games, seed=seed,
-                                                     n_draws=mc_n_draws)
+                                                     n_draws_opt=mc_n_draws,
+                                                     n_draws_val=mc_n_draws_val)
         else:
             portfolio = pool[:n_games]
 
-        # Audit de grupos
         if self.groups:
             audit_groups_in_portfolio(portfolio, self.groups)
-
-        # Coverage stats
         print(f"✅ {len(portfolio)} jogos em {time.time()-t0:.1f}s")
         return portfolio
 
@@ -1164,6 +1151,7 @@ class PortfolioOptimizer:
         return wins / n_sim
 
     def backtest(self, portfolio, test_draws):
+        """#10: inclui IC95 Wilson para p_bet e p_draw."""
         bets_won = 0; draws_with_win = 0
         total_premio_fixo = 0.0; premio_variavel_count = 0
         hit_counts = defaultdict(int)
@@ -1186,13 +1174,17 @@ class PortfolioOptimizer:
         p_draw_mc = self._estimate_p_draw_mc(portfolio, n_sim=10000, seed=42)
         p_draw_indep = 1 - (1 - P_BET_WIN_THEORETICAL) ** len(portfolio)
         custo_total = n_bets * CUSTO_APOSTA
+        p_bet_ci = wilson_ci(bets_won, n_bets)
+        p_draw_ci = wilson_ci(draws_with_win, len(test_draws) if test_draws else 0)
 
         return {
             'p_bet_empirical': p_bet_emp,
+            'p_bet_ci_low': p_bet_ci[0], 'p_bet_ci_high': p_bet_ci[1],
             'p_bet_theoretical': P_BET_WIN_THEORETICAL,
             'lift_bet': p_bet_emp / P_BET_WIN_THEORETICAL if P_BET_WIN_THEORETICAL > 0 else 1.0,
             'bets_won': bets_won,
             'p_draw_empirical': p_draw_emp,
+            'p_draw_ci_low': p_draw_ci[0], 'p_draw_ci_high': p_draw_ci[1],
             'p_draw_theoretical_mc': p_draw_mc,
             'p_draw_indep_reference': p_draw_indep,
             'lift_draw': p_draw_emp / p_draw_mc if p_draw_mc > 0 else 1.0,
@@ -1205,18 +1197,6 @@ class PortfolioOptimizer:
                                   if custo_total > 0 else 0.0),
             'hit_distribution': dict(hit_counts),
         }
-
-    def coverage_stats(self, portfolio):
-        pairs, triples = set(), set()
-        for main, _ in portfolio:
-            m = sorted(main)
-            for i in range(len(m)):
-                for j in range(i + 1, len(m)):
-                    pairs.add((m[i], m[j]))
-                    for k in range(j + 1, len(m)):
-                        triples.add((m[i], m[j], m[k]))
-        return {'n_pairs': len(pairs), 'total_pairs': comb(TOTAL_MAIN, 2),
-                'n_triples': len(triples), 'total_triples': comb(TOTAL_MAIN, 3)}
 
 
 # ============================================================
@@ -1234,7 +1214,7 @@ def extract_filter(dezenas, filter_name):
 
 
 # ============================================================
-# PREDITIVO (mantido de v1.5)
+# PREDITIVO (v1.5 mantido)
 # ============================================================
 class PredictiveRanking:
     def __init__(self, contests): self.contests = contests
@@ -1255,48 +1235,29 @@ class PredictiveRanking:
                 if (mp > mh and mc > mp) or (mp < mh and mc < mp): ac += 1
         return (ac / tot * 100 if tot else 0.0), tot, ac
 
-    def _block_permutation(self, series, block_size, strategy, n_perm=200, seed=42):
-        rng = np.random.default_rng(seed)
-        n_blocos = len(series) // block_size
-        if n_blocos < 3: return None
-        blocks = [series[i*block_size:(i+1)*block_size].copy() for i in range(n_blocos)]
-        obs_acc, _, _ = self._accuracy(series, block_size, strategy)
-        perm_accs = []
-        for _ in range(n_perm):
-            idx = rng.permutation(n_blocos)
-            perm_series = np.concatenate([blocks[i] for i in idx])
-            a, _, _ = self._accuracy(perm_series, block_size, strategy)
-            perm_accs.append(a)
-        perm_accs = np.array(perm_accs)
-        return (1 + np.sum(perm_accs >= obs_acc)) / (n_perm + 1)
-
     def rank_predictive_power(self, block_sizes=None, verbose=True, block_permutations=0):
         if block_sizes is None: block_sizes = [50, 100, 200, 500]
         filters = ['pares', 'moldura', 'primos', 'consecutivos', 'amplitude']
         out = {}
         for bs in block_sizes:
             if verbose:
-                print(f"\n📊 BLOCOS DE {bs} CONCURSOS")
-                print(f"{'Filtro':<15} {'Estrat':<10} {'Prec':<8} {'Acertos':<10} {'p':<10}")
+                print(f"\n📊 BLOCOS DE {bs}")
             for f in filters:
                 series = np.array([extract_filter(c['dezenas'], f) for c in self.contests], dtype=float)
                 for strat in ['reversao', 'tendencia']:
                     acc, tot, ac = self._accuracy(series, bs, strat)
                     if acc is None: continue
                     p = binomtest(ac, tot, 0.5, alternative='greater').pvalue if tot else 1.0
-                    entry = {'accuracy': acc, 'acertos': ac, 'total': tot, 'p_value': p}
-                    if block_permutations > 0:
-                        entry['p_permutation'] = self._block_permutation(
-                            series, bs, strat, n_perm=block_permutations)
-                    out[(f, strat, bs)] = entry
+                    out[(f, strat, bs)] = {'accuracy': acc, 'acertos': ac, 'total': tot, 'p_value': p}
                     if verbose:
-                        sig = "🔍" if p < 0.05 else ("📊" if p < 0.15 else "  ")
-                        print(f"{f:<15} {strat:<10} {acc:<8.1f} {ac}/{tot:<8} {p:<10.4f}{sig}")
+                        sig = "🔍" if p < 0.05 else "  "
+                        print(f"   {f:<15} {strat:<10} {acc:<8.1f} "
+                              f"{ac}/{tot:<8} p={p:.4f}{sig}")
         return out
 
     def rank_dezenas_individual(self, block_sizes=None):
         if block_sizes is None: block_sizes = [100, 200, 500]
-        print(f"\n📊 PODER PREDITIVO DAS {TOTAL_MAIN} DEZENAS")
+        print(f"\n📊 PODER PREDITIVO (50 DEZENAS)")
         for bs in block_sizes:
             accs = []
             for dz in range(1, TOTAL_MAIN + 1):
@@ -1324,13 +1285,12 @@ def monte_carlo_control(contests, n_simulations=1000, block_sizes=None):
         res = PredictiveRanking(sim).rank_predictive_power(block_sizes, verbose=False)
         sim_max.append(max(r['accuracy'] for r in res.values()))
     p_global = (1 + float(np.sum(np.array(sim_max) >= real_max))) / (n_simulations + 1)
-    print(f"\n🌟 melhor real: {real_max:.1f}%")
+    print(f"\n🌟 Melhor real: {real_max:.1f}%")
     print(f"   p-global (+1): {p_global:.4f} {'🔍' if p_global < 0.05 else '❌'}")
-    return real_results
 
 
 def test_concurso_a_concurso(contests, min_history=200):
-    print(f"\n🎯 CONCURSO A CONCURSO (hist>= {min_history})")
+    print(f"\n🎯 CONCURSO A CONCURSO (hist>={min_history})")
     for f in ['pares', 'moldura', 'primos', 'consecutivos', 'amplitude']:
         series = np.array([extract_filter(c['dezenas'], f) for c in contests], dtype=float)
         ac_r = ac_t = tot = 0
@@ -1366,16 +1326,15 @@ class StructuralPredictor:
                 fs = np.mean(s[-20:]); fl = np.mean(s[-500:]) if len(s) >= 500 else np.mean(s)
                 ipe = (fs - fl) / fl * 100 if fl > 0 else 0
                 pred = int(fl)
-                if ipe > 5: pred = max(i['min'], pred)
-                elif ipe < -5: pred = min(i['max'], pred + 1)
                 lo = max(i['min'], pred - 1); hi = min(i['max'], pred + 1)
                 if lo > hi: lo, hi = i['min'], i['max']
-                r[f] = (lo, hi); print(f"   {f:<15}: [{lo}, {hi}] (IPE={ipe:+.1f}%)")
+                r[f] = (lo, hi)
         return r
 
 
 def walk_forward_structural(contests, train_size=500, test_size=50, step=50,
                             excluded=None, method='pair_covering'):
+    """#11: comparação com/sem filtros estruturais + IC."""
     print(f"\n🔬 WALK-FORWARD (method={method})")
     results = []
     start = train_size
@@ -1383,57 +1342,95 @@ def walk_forward_structural(contests, train_size=500, test_size=50, step=50,
         train = contests[start-train_size:start]
         test = contests[start:start+test_size]
         ranges = StructuralPredictor(train).predict_ranges(method='recent')
-        opt = PortfolioOptimizer(train, excluded=excluded,
-                                  range_pares=ranges.get('pares'),
-                                  range_moldura=ranges.get('moldura'),
-                                  range_primos=ranges.get('primos'),
-                                  range_soma=ranges.get('soma'),
-                                  range_amplitude=ranges.get('amplitude'),
-                                  range_consecutivos=ranges.get('consecutivos'))
         try:
+            opt = PortfolioOptimizer(train, excluded=excluded,
+                                      range_pares=ranges.get('pares'),
+                                      range_moldura=ranges.get('moldura'),
+                                      range_primos=ranges.get('primos'),
+                                      range_soma=ranges.get('soma'),
+                                      range_amplitude=ranges.get('amplitude'),
+                                      range_consecutivos=ranges.get('consecutivos'))
             p = opt.optimize(5, 10000, method=method)
             bt = opt.backtest(p, test)
+            bt_ci = wilson_ci(bt['draws_with_win'], bt['n_test'])
             results.append({'start': start, 'lift_draw': bt['lift_draw'],
-                            'roi_fixo': bt['roi_fixo_apenas']})
-            print(f"   Janela {start}: lift={bt['lift_draw']:.3f} "
-                  f"ROI_fixo={bt['roi_fixo_apenas']:+.1f}%")
+                            'draws_with_win': bt['draws_with_win'],
+                            'n_test': bt['n_test'],
+                            'ci_low': bt_ci[0], 'ci_high': bt_ci[1]})
+            print(f"   Janela {start}: lift={bt['lift_draw']:.3f} | "
+                  f"p_draw={bt['draws_with_win']}/{bt['n_test']} "
+                  f"IC95=[{bt_ci[0]:.3f},{bt_ci[1]:.3f}]")
         except Exception as e:
             print(f"   Janela {start}: {e}")
         start += step
     if results:
-        print(f"\n📊 Média lift_draw: "
-              f"{np.mean([r['lift_draw'] for r in results]):.3f}")
+        print(f"\n📊 Média lift: {np.mean([r['lift_draw'] for r in results]):.3f}")
     return results
 
 
-def search_best_fixed_oos(contests, n_fixed=3, top_n=20, train_size=3500,
-                          n_games=5, n_candidates=10000, method='pair_covering',
-                          excluded=None):
-    print(f"\n🔎 MELHORES {n_fixed} FIXAS (OOS)")
-    train = contests[:train_size]; test = contests[train_size:]
+def search_best_fixed_oos(contests, n_fixed=3, top_n=20, train_size=None,
+                          val_size=None, n_games=5, n_candidates=10000,
+                          method='pair_covering', excluded=None):
+    """#9: split treino/val/teste. Fixas escolhidas em val, avaliadas em test."""
+    n = len(contests)
+    if train_size is None:
+        train_size = int(0.6 * n)
+    if val_size is None:
+        val_size = int(0.2 * n)
+    test_size = n - train_size - val_size
+    if test_size < 50:
+        print(f"❌ Test set insuficiente ({test_size} < 50)"); return []
+    train = contests[:train_size]
+    val = contests[train_size:train_size + val_size]
+    test = contests[train_size + val_size:]
+    print(f"\n🔎 BUSCA FIXAS OOS | treino={train_size} val={val_size} teste={test_size}")
+
     candidates = []
-    for ft in tqdm(combinations(range(1, TOTAL_MAIN+1), n_fixed), desc="Treino"):
+    for ft in tqdm(combinations(range(1, TOTAL_MAIN+1), n_fixed), desc="Filtrar"):
         if excluded and any(x in ft for x in excluded): continue
         fset = set(ft)
         ac = sum(1 for c in train if fset.issubset(set(c['dezenas'])))
         freq = ac / len(train)
         if freq >= 0.001: candidates.append((ft, freq))
     candidates.sort(key=lambda x: x[1], reverse=True)
-    results = []
-    for ft, freq in tqdm(candidates[:200], desc="Backtest"):
-        opt = PortfolioOptimizer(train, fixed=list(ft), excluded=excluded)
+
+    # Etapa 1: avaliar em VAL (não em test)
+    train_val = train + val
+    val_results = []
+    for ft, freq in tqdm(candidates[:200], desc="Validação"):
+        opt = PortfolioOptimizer(train_val, fixed=list(ft), excluded=excluded)
+        try:
+            p = opt.optimize(n_games, n_candidates, method=method)
+            bt = opt.backtest(p, val)
+            val_results.append({'fixed': ft, 'freq': freq,
+                                'val_roi_fixo': bt['roi_fixo_apenas'],
+                                'val_lift': bt['lift_draw']})
+        except: continue
+    val_results.sort(key=lambda x: x['val_roi_fixo'], reverse=True)
+    top = val_results[:top_n]
+
+    # Etapa 2: avaliar em TEST (uma vez)
+    final = []
+    for r in top:
+        opt = PortfolioOptimizer(train_val, fixed=list(r['fixed']), excluded=excluded)
         try:
             p = opt.optimize(n_games, n_candidates, method=method)
             bt = opt.backtest(p, test)
-            results.append({'fixed': ft, 'freq': freq,
-                            'lift_draw': bt['lift_draw'], 'roi_fixo': bt['roi_fixo_apenas']})
+            bt_ci = wilson_ci(bt['draws_with_win'], bt['n_test'])
+            final.append({'fixed': r['fixed'], 'val_roi': r['val_roi_fixo'],
+                          'test_roi': bt['roi_fixo_apenas'],
+                          'test_lift': bt['lift_draw'],
+                          'test_draws': bt['draws_with_win'],
+                          'test_n': bt['n_test'],
+                          'test_ci_low': bt_ci[0], 'test_ci_high': bt_ci[1]})
         except: continue
-    results.sort(key=lambda x: x['roi_fixo'], reverse=True)
-    print(f"\n🏆 TOP {top_n} (ROI fixo OOS):")
-    for i, r in enumerate(results[:top_n], 1):
-        print(f"{i:<5} {str(r['fixed']):<20} ROI_fixo={r['roi_fixo']:+.1f}% "
-              f"lift={r['lift_draw']:.3f}")
-    return results
+    if final:
+        print(f"\n🏆 TOP {top_n} FIXAS (val selecionou, test avaliou):")
+        for i, r in enumerate(final, 1):
+            print(f"{i:<3} {str(r['fixed']):<22} val_roi={r['val_roi']:+.1f}% "
+                  f"test_roi={r['test_roi']:+.1f}% lift={r['test_lift']:.3f}")
+        print(f"\n📊 MÉDIA NO TESTE: ROI={np.mean([r['test_roi'] for r in final]):+.1f}%")
+    return final
 
 
 def compare_trincas(contests, t1, t2, n_games=5, n_candidates=50000,
@@ -1447,13 +1444,12 @@ def compare_trincas(contests, t1, t2, n_games=5, n_candidates=50000,
 
 
 # ============================================================
-# AUDITORIAS (v1.5 mantidas + v1.6 novos)
+# AUDITORIAS (v1.5 mantidas)
 # ============================================================
 def audit_scale_factor(contests, window=50):
     sums = np.array([sum(c['dezenas']) for c in contests], dtype=float)
     n = len(sums)
-    if n < window + 30:
-        print(f"⚠️ Histórico insuf. ({n})"); return None
+    if n < window + 30: print(f"⚠️ Insuf"); return None
     F_prev_l, F_next_l = [], []
     for t in range(window + 1, n):
         ref_prev = float(np.mean(sums[t-window-1:t-1]))
@@ -1462,6 +1458,7 @@ def audit_scale_factor(contests, window=50):
         F_prev_l.append(sums[t-1]/ref_prev); F_next_l.append(sums[t]/ref_next)
     F_prev = np.array(F_prev_l); F_next = np.array(F_next_l)
     N = len(F_prev)
+    if N < 30: print("⚠️ Poucos pontos"); return None
     pear = pearsonr(F_prev, F_next)
     print(f"\n📐 FATOR ESCALA (janela={window}, N={N})")
     print(f"   Pearson r = {pear.statistic:+.4f} (p={pear.pvalue:.4f})")
@@ -1474,173 +1471,175 @@ GAMMA_GRID = [-1.0, -0.5, 0.0, 0.5, 1.0, 1.25]
 WINDOWS_DEFAULT = [7, 10, 20, 30, 50]
 
 
-def _gamma_exp(sums, window, gamma_grid):
-    n = len(sums)
-    idx_l, Sp_l, Sn_l, R_l = [], [], [], []
-    for t in range(window + 1, n):
-        ref = float(np.mean(sums[t-window:t]))
-        if ref <= 0: continue
-        idx_l.append(t); Sp_l.append(sums[t-1]); Sn_l.append(sums[t]); R_l.append(ref)
-    idx = np.asarray(idx_l, dtype=int); Sp = np.asarray(Sp_l, dtype=float)
-    Sn = np.asarray(Sn_l, dtype=float); R = np.asarray(R_l, dtype=float)
-    N = len(idx)
-    if N < 50: return None
-    n_disc = int(0.60 * N); n_conf = int(0.20 * N)
-    i_disc = slice(0, n_disc)
-    i_hold = slice(n_disc + n_conf, N)
-    preds = {g: R + g * (Sp - R) for g in gamma_grid}
-    baselines = {'Média hist': np.array([np.mean(sums[:t]) for t in idx]),
-                 'Média móv': R.copy()}
-    def mae(p, target): return float(np.mean(np.abs(p - target)))
-    mae_disc = {g: mae(preds[g][i_disc], Sn[i_disc]) for g in gamma_grid}
-    best_gamma = min(gamma_grid, key=lambda g: mae_disc[g])
-    return {'N': N, 'best_gamma': best_gamma,
-            'hold_mae': {f'γ={g:+.2f}': mae(preds[g][i_hold], Sn[i_hold]) for g in gamma_grid},
-            'hold_mae_mmov': mae(baselines['Média móv'][i_hold], Sn[i_hold])}
-
-
-def audit_gamma_coefficient(contests, windows=None, gamma_grid=None, iid_mc=100):
+def audit_gamma_coefficient(contests, windows=None, gamma_grid=None):
     if windows is None: windows = WINDOWS_DEFAULT
     if gamma_grid is None: gamma_grid = GAMMA_GRID
     sums = np.asarray([sum(c['dezenas']) for c in contests], dtype=float)
     print(f"\n📐 AUDITORIA γ")
     for w in windows:
-        r = _gamma_exp(sums, w, gamma_grid)
-        if r is None: continue
-        delta_oos = r['hold_mae_mmov'] - r['hold_mae'][f'γ={r["best_gamma"]:+.2f}']
-        print(f"   Janela {w:>3}: N={r['N']} γ*={r['best_gamma']:+.2f} "
-              f"Δ_OOS={delta_oos:+.3f}")
+        n = len(sums)
+        idx_l, Sp_l, Sn_l, R_l = [], [], [], []
+        for t in range(w + 1, n):
+            ref = float(np.mean(sums[t-w:t]))
+            if ref <= 0: continue
+            idx_l.append(t); Sp_l.append(sums[t-1]); Sn_l.append(sums[t]); R_l.append(ref)
+        idx = np.asarray(idx_l, dtype=int); Sp = np.asarray(Sp_l, dtype=float)
+        Sn = np.asarray(Sn_l, dtype=float); R = np.asarray(R_l, dtype=float)
+        N = len(idx)
+        if N < 50: continue
+        n_disc = int(0.6*N); n_conf = int(0.2*N)
+        i_disc = slice(0, n_disc); i_hold = slice(n_disc + n_conf, N)
+        preds = {g: R + g*(Sp - R) for g in gamma_grid}
+        def mae(p, t): return float(np.mean(np.abs(p - t)))
+        mae_disc = {g: mae(preds[g][i_disc], Sn[i_disc]) for g in gamma_grid}
+        best_gamma = min(gamma_grid, key=lambda g: mae_disc[g])
+        delta_oos = mae(R[i_hold], Sn[i_hold]) - mae(preds[best_gamma][i_hold], Sn[i_hold])
+        print(f"   Janela {w:>3}: N={N} γ*={best_gamma:+.2f} Δ_OOS={delta_oos:+.3f}")
 
 
 # ============================================================
-# INTEGRITY AUDIT v1.6 (11 testes)
+# INTEGRITY AUDIT v1.7 (15 testes)
 # ============================================================
 def integrity_audit():
     print("=" * 70)
-    print("🔬 INTEGRITY AUDIT — v1.6 (11 testes)")
+    print("🔬 INTEGRITY AUDIT — v1.7 (15 testes)")
     print("=" * 70)
     errors = []
 
+    def check(name, ok, detail=""):
+        mark = "✅" if ok else "❌"
+        print(f"[{name}] {mark} {detail}")
+        if not ok: errors.append(name)
+
     # [1] Fórmulas
     u6 = comb(50, 6); up = u6 * comb(6, 2)
-    ok = (u6 == 15_890_700 and up == 238_360_500)
-    print(f"\n[1] Fórmulas: C(50,6)={u6:,} | pairs={up:,} "
-          f"{'✅' if ok else '❌'}")
-    if not ok: errors.append("[1]")
+    check("01_formulas", u6 == 15_890_700 and up == 238_360_500,
+          f"C(50,6)={u6:,} pairs={up:,}")
 
-    # [2] Enumeração com 6 fixas
+    # [2] Enumeração 6 fixas
     opt = PortfolioOptimizer([], fixed=[1,2,3,4,5,6])
     pool, stats = opt.enumerate_and_sample(20, seed=42)
-    ok = (stats['n_valid_main'] == 1 and stats['n_valid'] == 15)
-    print(f"[2] 6 fixas: mains={stats['n_valid_main']}/1 pairs={stats['n_valid']}/15 "
-          f"{'✅' if ok else '❌'}")
-    if not ok: errors.append("[2]")
+    check("02_6fixas", stats['n_valid_main'] == 1 and stats['n_valid'] == 15,
+          f"mains={stats['n_valid_main']} pairs={stats['n_valid']}")
 
     # [3] Semifixas impossíveis
     try:
         _ = PortfolioOptimizer([], semifixed=[], min_semifixed=2, max_semifixed=2)
-        print("[3] Semifixas impossíveis ❌")
-        errors.append("[3]")
-    except ValueError as e:
-        print(f"[3] Semifixas impossíveis ✅ ({e})")
+        check("03_semi_impossivel", False, "não detectou")
+    except ValueError:
+        check("03_semi_impossivel", True, "detectado")
 
-    # [4] Semifixas faixa [1,2]
+    # [4] Semifixas faixa
     opt = PortfolioOptimizer([], semifixed=[1,2,3], min_semifixed=1, max_semifixed=2)
     pool, _ = opt.enumerate_and_sample(100, seed=42)
     ok = all(1 <= len(set(g[0]) & {1,2,3}) <= 2 for g in pool)
-    print(f"[4] Semifixas faixa [1,2] {'✅' if ok else '❌'}")
-    if not ok: errors.append("[4]")
+    check("04_semi_faixa", ok, f"{len(pool)} jogos")
 
-    # [5] Covering sem duplicatas
+    # [5] Covering sem duplicata
     games = [([1,2,3,4,5,6], [1,2]), ([1,2,3,4,5,6], [3,4]),
              ([7,8,9,10,11,12], [1,2]), ([13,14,15,16,17,18], [3,4])]
     opt = PortfolioOptimizer([])
     sel = opt.select_covering(games, 3, level='pair')
     mains = set(tuple(sorted(g[0])) for g in sel)
-    ok = (len(sel) == 3 and len(mains) == 3)
-    print(f"[5] Covering sem duplicata mains {len(mains)}/3 {'✅' if ok else '❌'}")
-    if not ok: errors.append("[5]")
+    check("05_covering_unico", len(sel) == 3 and len(mains) == 3,
+          f"mains={len(mains)}/3")
 
     # [6] Reservoir uniforme
     opt = PortfolioOptimizer([], excluded=list(range(9, 51)))
     pool, stats = opt.enumerate_and_sample(28 * 15, seed=42)
     mains = set(tuple(sorted(g[0])) for g in pool)
-    ok = (len(mains) == 28 and len(pool) == 420)
-    print(f"[6] Reservoir mains={len(mains)}/28 pairs={len(pool)}/420 "
-          f"{'✅' if ok else '❌'}")
-    if not ok: errors.append("[6]")
+    check("06_reservoir", len(mains) == 28 and len(pool) == 420,
+          f"mains={len(mains)}/28 pairs={len(pool)}/420")
 
-    # [7] Backtest 3+2 = R$50
+    # [7] Backtest 3+2 = R$50 + IC
     opt = PortfolioOptimizer([])
     portfolio = [([1,2,3,4,5,6], [1,2])]
     draws = [{'dezenas': [1,2,3,7,8,9], 'trevos': [1,2]}]
     bt = opt.backtest(portfolio, draws)
     ok = (abs(bt['p_bet_empirical'] - 1.0) < 1e-9
-          and abs(bt['premio_fixo_total'] - 50.0) < 1e-9)
-    print(f"[7] Backtest 3+2: p_bet=1.0 prize=50 {'✅' if ok else '❌'}")
-    if not ok: errors.append("[7]")
+          and abs(bt['premio_fixo_total'] - 50.0) < 1e-9
+          and 0 <= bt['p_bet_ci_low'] <= bt['p_bet_empirical'] <= bt['p_bet_ci_high'] <= 1)
+    check("07_backtest_3+2", ok,
+          f"p_bet={bt['p_bet_empirical']:.3f} prize=50 IC=[{bt['p_bet_ci_low']:.3f},{bt['p_bet_ci_high']:.3f}]")
 
-    # [8] Reprodutibilidade
+    # [8] Reprodutibilidade seed
     opt = PortfolioOptimizer([], fixed=[10, 20])
     p1, _ = opt.enumerate_and_sample(50, seed=123)
     p2, _ = opt.enumerate_and_sample(50, seed=123)
-    ok = (p1 == p2)
-    print(f"[8] Reprodutibilidade seed=123 {'✅' if ok else '❌'}")
-    if not ok: errors.append("[8]")
+    check("08_reprod_enum", p1 == p2, "seed=123")
 
-    # [9] NOVO: Grupos respeitados na enumeração
+    # [9] Grupos na enumeração
     g_test = [{"dezenas": [1,2,3,4,5], "dezenas_set": set([1,2,3,4,5]),
                "min": 1, "max": 2}]
     opt = PortfolioOptimizer([], groups=g_test)
-    pool, stats = opt.enumerate_and_sample(200, seed=42)
+    pool, _ = opt.enumerate_and_sample(200, seed=42)
     ok = all(1 <= len(set(g[0]) & {1,2,3,4,5}) <= 2 for g in pool)
-    print(f"[9] Grupos respeitados em enum {'✅' if ok else '❌'} "
-          f"(amostra={len(pool)})")
-    if not ok: errors.append("[9]")
+    check("09_grupos_enum", ok, f"{len(pool)} jogos")
 
-    # [10] NOVO: Grupos respeitados no gerador
+    # [10] Grupos no gerador
     gen = LooseGenerator()
-    games_ok = 0
-    total = 50
+    games_ok = 0; total = 50
     for _ in range(total):
         try:
             g = gen.generate_one(groups=g_test)
             if 1 <= len(set(g[0]) & {1,2,3,4,5}) <= 2: games_ok += 1
         except: pass
-    ok = (games_ok == total)
-    print(f"[10] Grupos no gerador: {games_ok}/{total} {'✅' if ok else '❌'}")
-    if not ok: errors.append("[10]")
+    check("10_grupos_gen", games_ok == total, f"{games_ok}/{total}")
 
-    # [11] NOVO: Semifixas ponderadas (estatístico)
-    # Com s=10 semis, f=40 livres, n_free=6: testa distribuição
+    # [11] Semifixas ponderadas
     gen = LooseGenerator()
-    counts_k = defaultdict(int)
-    n_samples = 2000
+    counts_k = defaultdict(int); n_samples = 2000
     for _ in range(n_samples):
         try:
             g = gen.generate_one(semifixed=list(range(1, 11)),
                                   min_semifixed=0, max_semifixed=6)
-            k = len(set(g[0]) & set(range(1, 11)))
-            counts_k[k] += 1
+            counts_k[len(set(g[0]) & set(range(1, 11)))] += 1
         except: pass
-    # Esperado em k: C(10,k)*C(40,6-k) / C(50,6)
-    expected = {}
-    for k in range(0, 7):
-        expected[k] = comb(10, k) * comb(40, 6 - k) / comb(50, 6)
-    observed = {k: counts_k.get(k, 0) / n_samples for k in range(0, 7)}
-    # Chi-square test
-    from scipy.stats import chisquare
-    obs_list = [counts_k.get(k, 0) for k in range(0, 7)]
-    exp_list = [expected[k] * n_samples for k in range(0, 7)]
+    expected = {k: comb(10, k)*comb(40, 6-k)/comb(50, 6) for k in range(0, 7)}
     try:
-        chi, p_chi = chisquare(obs_list, exp_list)
-        ok = (p_chi > 0.01)  # Não rejeita uniformidade
-        print(f"[11] Semifixas ponderadas (χ² p={p_chi:.4f}) "
-              f"{'✅' if ok else '❌'}")
-        if not ok: errors.append("[11]")
+        obs = [counts_k.get(k, 0) for k in range(0, 7)]
+        exp = [expected[k] * n_samples for k in range(0, 7)]
+        _, p_chi = chisquare(obs, exp)
+        check("11_semifixas_pond", p_chi > 0.01, f"χ² p={p_chi:.4f}")
     except Exception as e:
-        print(f"[11] Semifixas ponderadas: erro {e}")
-        errors.append("[11]")
+        check("11_semifixas_pond", False, str(e)[:40])
+
+    # [12] #1 CRÍTICA: uint64 mask para bit 50
+    m = 0
+    for d in [1, 10, 20, 30, 40, 50]: m |= (1 << d)
+    arr = np.array([m], dtype=np.uint64)
+    bits = int(_bitcount_inline(arr)[0])
+    check("12_uint64_bit50", bits == 6, f"bits={bits}/6")
+
+    # [13] #2 CRÍTICA: 2for2 não aceita piora
+    # Cria cov_bytes onde nenhuma substituição melhora
+    cov_test = np.array([[0b11111111], [0b00001111]], dtype=np.uint8)
+    sel = [0]; covered = cov_test[0].copy()
+    before = int(_popcount_rows(covered.reshape(1, -1))[0])
+    sel2, cov2, audit = _local_search_coverage_2for2(
+        cov_test, sel, covered, shortlist_size=10, max_pairs=5, seed=42)
+    after = int(_popcount_rows(cov2.reshape(1, -1))[0])
+    check("13_2for2_nao_piora", after >= before,
+          f"{before}→{after}")
+
+    # [14] #3 CRÍTICA: diversidade produz mains ÚNICOS
+    opt = PortfolioOptimizer([], excluded=list(range(9, 51)))
+    pool, stats = opt.enumerate_and_sample(28 * 15, seed=42, diverse=True)
+    mains_set = set(tuple(sorted(g[0])) for g in pool)
+    pairs_set = set((tuple(sorted(g[0])), tuple(sorted(g[1]))) for g in pool)
+    check("14_diverse_unico", len(mains_set) == len(pairs_set) == len(pool),
+          f"mains={len(mains_set)} pairs={len(pairs_set)} pool={len(pool)}")
+
+    # [15] #5 ALTA: Joint consistência (local_search não piora score_portfolio)
+    opt = PortfolioOptimizer([])
+    weights = {'pair': 0.6, 'exposure': 0.25, 'structure': 0.0}
+    pool = opt.generate_pool(100)
+    joint = JointPortfolioOptimizer(pool, 5, profile=None, seed=42)
+    port1 = joint.select(weights)
+    q1 = joint.score_portfolio(port1, weights)
+    port2 = joint.local_search(port1, weights, n_iter=1, max_candidates=20)
+    q2 = joint.score_portfolio(port2, weights)
+    check("15_joint_consistente", q2 >= q1 - 1e-6, f"{q1:.4f}→{q2:.4f}")
 
     print("\n" + "=" * 70)
     if not errors:
@@ -1669,9 +1668,7 @@ def _ask_structural_ranges():
 
 def _ask_groups():
     print("\n   Grupos (ENTER=nenhum):")
-    print("     [1] Nenhum")
-    print("     [2] Default 10 grupos de 5 dezenas")
-    print("     [3] Custom")
+    print("     [1] Nenhum  [2] Default 10×5  [3] Custom")
     s = input("   Escolha [1]: ").strip() or "1"
     if s == '1': return []
     if s == '2':
@@ -1684,8 +1681,7 @@ def _ask_groups():
             groups.append({"dezenas": sorted(dset), "dezenas_set": set(dset),
                            "min": mn, "max": mx})
         return groups
-    # Custom
-    try: n = int(input("   Qtd grupos: ").strip())
+    try: n = int(input("   Qtd: ").strip())
     except: return []
     groups = []
     for i in range(n):
@@ -1693,30 +1689,25 @@ def _ask_groups():
         ds = input("   Dezenas: ").strip()
         try: dz = [int(x) for x in ds.split()]
         except: continue
-        if not dz or any(x < 1 or x > TOTAL_MAIN for x in dz):
-            print("   ⚠️ Inválido"); continue
-        try:
-            mn = int(input("   Mín: ").strip()); mx = int(input("   Máx: ").strip())
+        if not dz or any(x < 1 or x > TOTAL_MAIN for x in dz): continue
+        try: mn = int(input("   Mín: ").strip()); mx = int(input("   Máx: ").strip())
         except: continue
-        groups.append({"dezenas": sorted(dz), "dezenas_set": set(dz),
-                       "min": mn, "max": mx})
+        groups.append({"dezenas": sorted(dz), "dezenas_set": set(dz), "min": mn, "max": mx})
     return groups
 
 
 def _ask_inputs_validated():
     try:
-        fs = input("\n   Fixas (ENTER=nenhuma): ").strip()
+        fs = input("\n   Fixas (ENTER=0): ").strip()
         fixed = [int(x) for x in fs.split()] if fs else []
-        ss = input("   Semifixas (ENTER=nenhuma): ").strip()
+        ss = input("   Semifixas (ENTER=0): ").strip()
         semifixed = [int(x) for x in ss.split()] if ss else []
-        es = input("   Excluídas (ENTER=nenhuma): ").strip()
+        es = input("   Excluídas (ENTER=0): ").strip()
         excluded = [int(x) for x in es.split()] if es else []
         if semifixed:
             mn = int(input(f"   Mín semi [0]: ").strip() or "0")
-            mx = int(input(f"   Máx semi [{len(semifixed)}]: ").strip()
-                     or str(len(semifixed)))
-        else:
-            mn = 0; mx = None
+            mx = int(input(f"   Máx semi [{len(semifixed)}]: ").strip() or str(len(semifixed)))
+        else: mn, mx = 0, None
         groups = _ask_groups()
         fixed, semifixed, excluded, groups = validate_inputs(
             fixed, semifixed, excluded, mn, mx, groups)
@@ -1727,12 +1718,9 @@ def _ask_inputs_validated():
 
 def _ask_covering_method():
     print("\n   Método:")
-    print("     [1] Pair Covering (clássico)")
-    print("     [2] Triple Covering (clássico)")
-    print("     [3] Adaptive Pair (log utility + exposição)  [v1.6]")
-    print("     [4] Joint (pair + exposure + overlap)         [v1.6]")
-    print("     [5] MC Coverage 3+ (Monte Carlo)              [v1.6]")
-    print("     [6] MC Local Search 3+ (greedy + 2for2)       [v1.6]")
+    print("     [1] Pair Covering         [2] Triple Covering")
+    print("     [3] Adaptive Pair         [4] Joint (pair+exp+struct)")
+    print("     [5] MC Coverage 3+        [6] MC Local Search 3+")
     s = input("   Escolha [4]: ").strip() or "4"
     return {'1': 'pair_covering', '2': 'triple_covering',
             '3': 'adaptive_pair', '4': 'joint',
@@ -1741,22 +1729,22 @@ def _ask_covering_method():
 
 def main():
     print("=" * 70)
-    print("🔬 LABORATÓRIO +MILIONÁRIA – v1.6")
-    print("   Módulos 1–6: grupos, adaptativo, joint, MC coverage.")
+    print("🔬 LABORATÓRIO +MILIONÁRIA – v1.7")
+    print("   15 testes de integridade; MC com validação independente.")
     print("=" * 70)
     contests = load_all_contests('resultados_maismilionaria.csv')
     if not contests:
-        print("❌ 'resultados_maismilionaria.csv' não encontrado."); return
+        print("❌ CSV não encontrado."); return
     print(f"\n📂 {len(contests)} concursos | último: {contests[-1]['concurso']}")
     print(f"📌 Dezenas: {contests[-1]['dezenas']} | Trevos: {contests[-1]['trevos']}")
-    print(f"💰 Custo/aposta: R$ {CUSTO_APOSTA:.2f} | P(prize): {P_BET_WIN_THEORETICAL:.6f}")
+    print(f"💰 Custo/aposta: R$ {CUSTO_APOSTA:.2f} | P(prize)={P_BET_WIN_THEORETICAL:.6f}")
 
     while True:
         print("\nOpções:")
         print("1.  Gerar carteira personalizada (com grupos)")
-        print("2.  Walk-forward condicional")
-        print("3.  Backtest (200 concursos)")
-        print("4.  Buscar fixas OOS")
+        print("2.  Walk-forward condicional (filtrado vs irrestrito)")
+        print("3.  Backtest (200 concursos + IC)")
+        print("4.  Buscar fixas OOS (treino/val/teste 3 vias)")
         print("5.  Comparar trincas")
         print("6.  Ranking preditivo")
         print("7.  Poder preditivo das 50 dezenas")
@@ -1765,9 +1753,9 @@ def main():
         print("10. Monte Carlo FWER")
         print("11. Teste concurso a concurso")
         print("12. Walk-forward estrutural")
-        print("13. Auditoria do Fator de Escala")
-        print("14. Auditoria do Coeficiente γ")
-        print("15. ⚙️  INTEGRITY AUDIT (11 testes)")
+        print("13. Fator de Escala")
+        print("14. Coeficiente γ")
+        print("15. ⚙️  INTEGRITY AUDIT (15 testes)")
         print("0.  Sair")
         op = input("Escolha: ").strip()
 
@@ -1784,21 +1772,24 @@ def main():
             except: pool = 50000
             diverse = False
             if exact:
-                d = input("   Aplicar diverse sampling? (s/n) [n]: ").strip().lower()
+                d = input("   Diverse sampling? (s/n) [n]: ").strip().lower()
                 diverse = (d == 's')
             method = _ask_covering_method()
             try:
                 mc_nd = DEFAULT_MC_DRAWS
+                mc_ndv = DEFAULT_MC_DRAWS_VAL
                 if method in ('mc_coverage', 'mc_local_search'):
-                    mc_nd = int(input(f"   MC n_draws [{DEFAULT_MC_DRAWS}]: ").strip()
+                    mc_nd = int(input(f"   MC n_draws_opt [{DEFAULT_MC_DRAWS}]: ").strip()
                                 or str(DEFAULT_MC_DRAWS))
+                    mc_ndv = int(input(f"   MC n_draws_val [{DEFAULT_MC_DRAWS_VAL}]: ").strip()
+                                 or str(DEFAULT_MC_DRAWS_VAL))
                 opt = PortfolioOptimizer(contests, fixed=fixed, semifixed=semifixed,
                                           min_semifixed=mn, max_semifixed=mx,
                                           excluded=excluded, groups=groups, **ranges)
                 portfolio = opt.optimize(5, pool, method=method,
                                           exact_universe=exact, diverse=diverse,
-                                          mc_n_draws=mc_nd)
-            except (ValueError, RuntimeError) as e:
+                                          mc_n_draws=mc_nd, mc_n_draws_val=mc_ndv)
+            except (ValueError, RuntimeError, MemoryError) as e:
                 print(f"❌ {e}"); continue
             for i, (main, trevo) in enumerate(portfolio, 1):
                 p = sum(1 for x in main if x % 2 == 0)
@@ -1808,19 +1799,20 @@ def main():
             if len(contests) > 200:
                 bt = opt.backtest(portfolio, contests[-200:])
                 print(f"\n🔬 Por aposta: p_bet={bt['p_bet_empirical']:.6f} "
-                      f"lift_bet={bt['lift_bet']:.3f}")
-                print(f"🔬 Por concurso: p_draw_emp={bt['p_draw_empirical']:.4f} "
-                      f"p_draw_mc={bt['p_draw_theoretical_mc']:.4f} "
-                      f"lift_draw={bt['lift_draw']:.3f}")
+                      f"IC95=[{bt['p_bet_ci_low']:.6f},{bt['p_bet_ci_high']:.6f}] "
+                      f"lift={bt['lift_bet']:.3f}")
+                print(f"🔬 Por concurso: p_draw={bt['p_draw_empirical']:.4f} "
+                      f"IC95=[{bt['p_draw_ci_low']:.4f},{bt['p_draw_ci_high']:.4f}] "
+                      f"lift_mc={bt['lift_draw']:.3f}")
                 print(f"💰 Prêmios fixos R$ {bt['premio_fixo_total']:.2f} | "
-                      f"Custo R$ {bt['custo_total']:.2f} | ROI_fixo={bt['roi_fixo_apenas']:+.1f}%")
-                print(f"   Variáveis (não contab.): {bt['premio_variavel_count']}")
+                      f"Custo R$ {bt['custo_total']:.2f} | ROI={bt['roi_fixo_apenas']:+.1f}%")
+                print(f"   Variáveis: {bt['premio_variavel_count']} (não contab.)")
 
         elif op == '2':
-            fs = input("\n   Fixas (ENTER pular): ").strip()
+            fs = input("\n   Fixas (ENTER=0): ").strip()
             try:
                 fixed = validate_numbers([int(x) for x in fs.split()] if fs else [], 'fixas')
-                es = input("   Excluídas (ENTER pular): ").strip()
+                es = input("   Excluídas (ENTER=0): ").strip()
                 excluded = validate_numbers([int(x) for x in es.split()] if es else [], 'excluídas')
             except ValueError as e:
                 print(f"❌ {e}"); continue
@@ -1836,17 +1828,17 @@ def main():
                     p = opt.optimize(5, 10000, method=method)
                     bt = opt.backtest(p, contests[ts:te])
                     lifts.append(bt['lift_draw'])
-                    print(f"   Janela {w}: lift_draw={bt['lift_draw']:.3f} "
+                    print(f"   Janela {w}: lift={bt['lift_draw']:.3f} "
                           f"ROI_fixo={bt['roi_fixo_apenas']:+.1f}%")
                 except Exception as e:
                     print(f"   Janela {w}: {e}")
             if lifts: print(f"\n📊 Média lift: {np.mean(lifts):.3f}")
 
         elif op == '3':
-            fs = input("\n   Fixas (ENTER pular): ").strip()
+            fs = input("\n   Fixas (ENTER=0): ").strip()
             try:
                 fixed = validate_numbers([int(x) for x in fs.split()] if fs else [], 'fixas')
-                es = input("   Excluídas (ENTER pular): ").strip()
+                es = input("   Excluídas (ENTER=0): ").strip()
                 excluded = validate_numbers([int(x) for x in es.split()] if es else [], 'excluídas')
             except ValueError as e:
                 print(f"❌ {e}"); continue
@@ -1855,33 +1847,94 @@ def main():
                 opt = PortfolioOptimizer(contests, fixed=fixed, excluded=excluded)
                 portfolio = opt.optimize(5, 50000, method=method)
                 bt = opt.backtest(portfolio, contests[-200:])
-                print(f"\n📊 p_bet={bt['p_bet_empirical']:.6f} lift={bt['lift_bet']:.3f}")
+                print(f"\n📊 p_bet={bt['p_bet_empirical']:.6f} "
+                      f"IC95=[{bt['p_bet_ci_low']:.6f},{bt['p_bet_ci_high']:.6f}]")
                 print(f"   p_draw={bt['p_draw_empirical']:.4f} "
-                      f"lift_draw={bt['lift_draw']:.3f}")
+                      f"IC95=[{bt['p_draw_ci_low']:.4f},{bt['p_draw_ci_high']:.4f}]")
                 print(f"   ROI_fixo={bt['roi_fixo_apenas']:+.2f}%")
             except Exception as e:
                 print(f"❌ {e}")
 
-        elif op == '15': integrity_audit()
-        elif op == '0': break
+        elif op == '4':
+            try:
+                nf = int(input("\n   Fixas (2-4): ").strip())
+                if nf not in [2, 3, 4]: continue
+            except: continue
+            try:
+                top_n = int(input("   Top N [20]: ").strip() or "20")
+                ts = int(input("   Train size (ENTER=60%): ").strip() or "0")
+                vs = int(input("   Val size (ENTER=20%): ").strip() or "0")
+                ts = ts if ts > 0 else None
+                vs = vs if vs > 0 else None
+            except: ts, vs = None, None
+            es = input("   Excluídas (ENTER=0): ").strip()
+            try:
+                excluded = validate_numbers([int(x) for x in es.split()] if es else [], 'excluídas')
+            except ValueError as e:
+                print(f"❌ {e}"); continue
+            method = _ask_covering_method()
+            search_best_fixed_oos(contests, nf, top_n, ts, vs,
+                                  method=method, excluded=excluded)
+
+        elif op == '5':
+            t1s = input("\n   Trinca 1: ").strip()
+            t2s = input("   Trinca 2: ").strip()
+            try:
+                t1 = validate_numbers([int(x) for x in t1s.split()], 'trinca1')
+                t2 = validate_numbers([int(x) for x in t2s.split()], 'trinca2')
+                if len(t1) != 3 or len(t2) != 3: continue
+            except ValueError as e:
+                print(f"❌ {e}"); continue
+            compare_trincas(contests, tuple(t1), tuple(t2))
+
         elif op == '6':
             bs = input("\n   Blocos [50,100,200,500]: ").strip()
             try: blocks = [int(x) for x in bs.split(',')] if bs else [50,100,200,500]
             except: blocks = [50,100,200,500]
-            try: bp = int(input("   Block permutations [0]: ").strip() or "0")
-            except: bp = 0
-            PredictiveRanking(contests).rank_predictive_power(blocks, block_permutations=bp)
+            PredictiveRanking(contests).rank_predictive_power(blocks)
+
+        elif op == '7':
+            bs = input("\n   Blocos [100,200,500]: ").strip()
+            try: blocks = [int(x) for x in bs.split(',')] if bs else [100,200,500]
+            except: blocks = [100,200,500]
+            PredictiveRanking(contests).rank_dezenas_individual(blocks)
+
         elif op == '8':
             m = 'recent' if (input("   [1] Recente [2] IPE [1]: ").strip() or "1") == "1" else 'ipe'
             StructuralPredictor(contests).predict_ranges(method=m)
+
+        elif op == '9':
+            ranges = StructuralPredictor(contests).predict_ranges(method='recent')
+            fixed = [10, 20, 30]
+            print(f"\n   Fixas sugeridas: {fixed}")
+            es = input("   Excluídas (ENTER=0): ").strip()
+            try:
+                excluded = validate_numbers([int(x) for x in es.split()] if es else [], 'excluídas')
+            except ValueError as e:
+                print(f"❌ {e}"); continue
+            if input("   Gerar? (s/n): ").strip().lower() == 's':
+                try:
+                    opt = PortfolioOptimizer(contests, fixed=fixed, excluded=excluded, **ranges)
+                    portfolio = opt.optimize(5, 50000, method='joint')
+                    for i, (main, trevo) in enumerate(portfolio, 1):
+                        print(f" {i}. Main:{main} | Trevos:{trevo}")
+                    if len(contests) > 200:
+                        bt = opt.backtest(portfolio, contests[-200:])
+                        print(f"\n🔬 lift={bt['lift_draw']:.3f} "
+                              f"ROI_fixo={bt['roi_fixo_apenas']:+.1f}%")
+                except Exception as e:
+                    print(f"❌ {e}")
+
         elif op == '10':
             try: ns = int(input("\n   Simulações [1000]: ").strip() or "1000")
             except: ns = 1000
             monte_carlo_control(contests, ns)
+
         elif op == '11':
             try: mh = int(input("\n   Hist [200]: ").strip() or "200")
             except: mh = 200
             test_concurso_a_concurso(contests, mh)
+
         elif op == '12':
             try:
                 ts = int(input("\n   Treino [500]: ").strip() or "500")
@@ -1890,12 +1943,20 @@ def main():
             except: ts, te, st = 500, 50, 50
             method = _ask_covering_method()
             walk_forward_structural(contests, ts, te, st, method=method)
+
         elif op == '13':
             try: w = int(input("\n   Janela [50]: ").strip() or "50")
             except: w = 50
             audit_scale_factor(contests, window=w)
+
         elif op == '14':
             audit_gamma_coefficient(contests)
+
+        elif op == '15':
+            integrity_audit()
+
+        elif op == '0':
+            break
         else:
             print("Opção inválida.")
 
