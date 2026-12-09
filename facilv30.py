@@ -1113,7 +1113,15 @@ def filter_historical_duplicates(candidates, historical, verbose=True):
                                     'duplicates_input': 0}
     hist_ranks = set(); hist_masks_list = []
     for h in historical:
-        hs = tuple(sorted(h)); hist_ranks.add(_rank_15(hs))
+        dezenas = h['dezenas'] if isinstance(h, dict) else h
+        hs = tuple(sorted(int(x) for x in dezenas))
+
+        if len(hs) != 15 or len(set(hs)) != 15:
+            continue
+        if any(x < 1 or x > 25 for x in hs):
+            continue
+
+        hist_ranks.add(_rank_15(hs))
         hist_masks_list.append(BITMASK_CACHE.get_mask(hs))
     hist_masks = np.array(hist_masks_list, dtype=np.uint32)
     accepted = []; seen = set(); rejected = dup_in = 0; max_int = 0
