@@ -2,24 +2,30 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — ABSENCE INTELLIGENCE v1.0.8-E1r
-Correções sobre v1.0.7-E1r (auditoria):
+LOTOFÁCIL — ABSENCE INTELLIGENCE v1.0.9.1 (Integridade Temporal)
+Correções sobre v1.0.9 (auditoria):
 
-  [F1] CRÍTICO: assert_consistency usava ag.observed_unique (não existe).
-       Substituído por len(ag.counts).
-  [F2] Validação mais forte: varredura COMPLETA de k=2 e k=3; amostragem
-       de k=4, 5, 6; e "sementes negativas" aleatórias (nunca observadas).
-  [F3] count_seed_occurrences valida a semente internamente.
-  [F4] Teste de integridade máscaras ↔ listas ausentes (todas as T linhas).
-  [F5] Diversificação reporta solicitado/selecionado/rejeitado/exaurido;
-       comparação sistemática com max_overlap = 5, 6, 7, 8.
-  [F6] consolidate() ganha flag standardize_comb; compare_standardization()
-       mostra o efeito de padronizar o componente combinatório (z-score).
-  [F7] sensitivity_top_n(): ranking integrado com 50/100/250/500 grupos/nível.
-  [F8] Walk-forward backtest com baseline aleatório e baseline frequentista.
-  [F9] Menu [V] roda bateria completa; export inclui validação empírica.
+  [H1] CRÍTICO: vazamento nas transições. compute_features(c) usava
+       trans_after_drawn[c]/trans_after_absent[c], que já incluem a
+       transição (c-1 → c) — ou seja, o próprio resultado a prever.
+       Corrigido para [c-1].
+  [H2] Teste automatizado de vazamento temporal: trunca o dataset em
+       cutoff c, recomputa features, exige igualdade bit-a-bit. Aborta
+       a bateria se detectar vazamento.
+  [H3] Padronização dentro do AbsencePredictor SEMPRE (antes só no
+       fallback numpy), alinhando sklearn e numpy no mesmo espaço.
+  [H4] Fallback numpy com monitoramento de loss, tolerância e iter_max.
+  [H5] E9 (freq intermediária + tendência) e E10 (freq + estado atual).
+  [H6] Baselines completos: B0 aleatório empírico (100 sims/rodada),
+       B1 histórico (freq global até min_train), B2 recente-10, B3
+       recente-20, B4 hipergeométrico (teórico).
+  [H7] Métricas: Brier, LogLoss, P(H>=3), P(H==k), distribuição completa.
+  [H8] Split 70/15/15 (dev/val/test) com --split-70-15-15; testes
+       finais reservados para uso único.
+  [H9] Validação de parâmetros CLI e do CSV (datas, sequência,
+       duplicados descartados, isolamento de classes).
 
-Preserva v1.0.0..v1.0.7-E1r intactas.
+Preserva v1.0.9.
 """
 
 import os
@@ -29,92 +35,97 @@ import json
 import math
 import time
 import random
+import argparse
+import re
 from math import comb
 from datetime import datetime
 from itertools import combinations
-from collections import Counter, defaultdict
+from collections import Counter
 
 import numpy as np
 
-VERSION = "1.0.8-E1r"
+try:
+    from sklearn.linear_model import LogisticRegression
+    HAS_SKLEARN = True
+except ImportError:
+    HAS_SKLEARN = False
 
+VERSION = "1.0.9.1"
 ALL_NUMS = tuple(range(1, 26))
-PARES_SET = {2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24}
-PRIMOS_SET = {2, 3, 5, 7, 11, 13, 17, 19, 23}
-FIBONACCI_SET = {1, 2, 3, 5, 8, 13, 21}
-MOLDURA_SET = {1, 2, 3, 4, 5, 6, 10, 11, 15, 16, 20, 21, 22, 23, 24, 25}
 THEO_P_ABSENT = 10.0 / 25.0
-
-MIN_CONTESTS = 100
-MIN_EXPECTED = 3.0
-LIFT_CAP = 5.0
+MIN_CONTESTS = 200
 
 
 # ============================================================
-# CORE
+# CARREGADOR (H9: validação reforçada)
 # ============================================================
 def find_default_csv():
-    candidates = [
-        'resultados_lotofacil.csv',
-        os.path.join('data', 'resultados_lotofacil.csv'),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resultados_lotofacil.csv'),
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'resultados_lotofacil.csv'),
-    ]
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    for p in ['resultados_lotofacil.csv',
+              os.path.join('data', 'resultados_lotofacil.csv'),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           'resultados_lotofacil.csv'),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data',
+                           'resultados_lotofacil.csv')]:
+        if os.path.isfile(p):
+            return p
     return None
 
 
-def _detect_csv_schema(header_row):
-    norm = [c.strip().lower() for c in header_row]
-    conc_idx, data_idx, dezena_idxs = None, None, []
+def _detect_schema(header):
+    norm = [c.strip().lower() for c in header]
+    ci = di = None
+    dizi = []
     for i, h in enumerate(norm):
-        if conc_idx is None and any(k in h for k in ('concurso', 'conc', 'sorteio', 'id')):
-            conc_idx = i
-        elif data_idx is None and any(k in h for k in ('data', 'date', 'dt')):
-            data_idx = i
-        elif any(h.startswith(p) for p in ('bola', 'dez', 'd', 'n', 'b')) and any(ch.isdigit() for ch in h):
-            dezena_idxs.append(i)
-    if conc_idx is not None and len(dezena_idxs) == 15:
-        return {'has_header': True, 'conc_idx': conc_idx, 'data_idx': data_idx, 'dezena_idxs': dezena_idxs}
-    has_header = any(not c.strip().isdigit() and '/' not in c and '-' not in c for c in header_row[:3])
-    return {'has_header': has_header, 'conc_idx': None, 'data_idx': None, 'dezena_idxs': None}
+        if ci is None and any(k in h for k in ('concurso', 'conc', 'sorteio', 'id')):
+            ci = i
+        elif di is None and any(k in h for k in ('data', 'date', 'dt')):
+            di = i
+        elif any(h.startswith(p) for p in ('bola', 'dez', 'd', 'n', 'b')) and any(c.isdigit() for c in h):
+            dizi.append(i)
+    if ci is not None and len(dizi) == 15:
+        return {'hdr': True, 'ci': ci, 'di': di, 'dizi': dizi}
+    hdr = any(not c.strip().isdigit() and '/' not in c and '-' not in c for c in header[:3])
+    return {'hdr': hdr, 'ci': None, 'di': None, 'dizi': None}
 
 
-def _parse_strict_row(row, schema):
-    if schema['dezena_idxs'] is not None:
-        max_req = max([schema['conc_idx']] + schema['dezena_idxs'])
-        if len(row) <= max_req:
-            return None, "colunas_insuficientes"
-        c_str = row[schema['conc_idx']].strip()
-        if not c_str.isdigit():
-            return None, "concurso_invalido"
-        concurso = int(c_str)
-        data_str = row[schema['data_idx']].strip() if (schema['data_idx'] is not None and schema['data_idx'] < len(row)) else ""
-        raw_vals = [row[i].strip() for i in schema['dezena_idxs']]
+def _parse_row(row, schema):
+    if schema['dizi'] is not None:
+        mr = max([schema['ci']] + schema['dizi'])
+        if len(row) <= mr:
+            return None, "cols"
+        if not row[schema['ci']].strip().isdigit():
+            return None, "conc"
+        conc = int(row[schema['ci']].strip())
+        data = row[schema['di']].strip() if schema['di'] is not None and schema['di'] < len(row) else ""
+        vals = [row[i].strip() for i in schema['dizi']]
     else:
         if len(row) < 16 or not row[0].strip().isdigit():
-            return None, "linha_invalida"
-        concurso = int(row[0].strip())
+            return None, "linha"
+        conc = int(row[0].strip())
         start = 2 if (len(row) >= 17 and ('/' in row[1] or '-' in row[1])) else 1
-        data_str = row[1].strip() if start == 2 else ""
-        raw_vals = [c.strip() for c in row[start:] if c.strip() != ""]
-        if len(raw_vals) != 15:
-            return None, "qtd_dezenas_invalida"
-
-    dezenas = []
-    for s in raw_vals:
+        data = row[1].strip() if start == 2 else ""
+        vals = [c.strip() for c in row[start:] if c.strip()]
+        if len(vals) != 15:
+            return None, "qtd"
+    nums = []
+    for s in vals:
         if not s.isdigit():
-            return None, "dezena_nao_numerica"
+            return None, "nan"
         v = int(s)
         if not (1 <= v <= 25):
-            return None, "dezena_fora_faixa"
-        dezenas.append(v)
-    if len(set(dezenas)) != 15:
-        return None, "dezenas_duplicadas"
-    dezenas.sort()
-    return {'concurso': concurso, 'data': data_str, 'dezenas': dezenas}, None
+            return None, "range"
+        nums.append(v)
+    if len(set(nums)) != 15:
+        return None, "dup"
+    nums.sort()
+    return {'concurso': conc, 'data': data, 'dezenas': nums}, None
+
+
+def _valid_date(s):
+    if not s:
+        return True
+    return bool(re.match(r'^\d{1,2}[/-]\d{1,2}[/-]\d{2,4}$', s)) or \
+           bool(re.match(r'^\d{4}-\d{2}-\d{2}$', s))
 
 
 class ContestDataset:
@@ -124,19 +135,10 @@ class ContestDataset:
         self.n_contests = len(contests)
         self.concursos = np.array([c['concurso'] for c in contests], dtype=np.int32)
         self.drawn_mat = np.zeros((self.n_contests, 25), dtype=np.int8)
-        self.absent_lists = []
-        self.absent_masks = np.zeros(self.n_contests, dtype=np.int32)
         for t, c in enumerate(contests):
-            s_drw = set(c['dezenas'])
-            for d in s_drw:
+            for d in c['dezenas']:
                 self.drawn_mat[t, d - 1] = 1
-            ab = tuple(d for d in ALL_NUMS if d not in s_drw)
-            self.absent_lists.append(ab)
-            m = 0
-            for d in ab:
-                m |= (1 << (d - 1))
-            self.absent_masks[t] = m
-        self.absent_mat = 1 - self.drawn_mat
+        self.absent_mat = (1 - self.drawn_mat).astype(np.int8)
 
     @property
     def last_concurso(self):
@@ -147,1357 +149,857 @@ class ContestDataset:
         return self.contests[-1]['data'] if self.n_contests > 0 else ""
 
 
-class _DatasetSlice:
-    """Shim leve para walk-forward (não reconstrói derived data)."""
-    def __init__(self, ds, end_t):
-        self.n_contests = end_t
-        self.absent_mat = ds.absent_mat[:end_t]
-        self.drawn_mat = ds.drawn_mat[:end_t]
-        self.absent_lists = ds.absent_lists[:end_t]
-        self.absent_masks = ds.absent_masks[:end_t]
-        self.concursos = ds.concursos[:end_t]
-        self.contests = ds.contests[:end_t]
+class _TruncatedDataset:
+    """View [0, end). Usada pelo teste de vazamento."""
+    def __init__(self, ds, end):
+        self.n_contests = end
+        self.absent_mat = ds.absent_mat[:end]
+        self.drawn_mat = ds.drawn_mat[:end]
+        self.concursos = ds.concursos[:end]
+        self.contests = ds.contests[:end]
         self.csv_path = ds.csv_path
 
     @property
     def last_concurso(self):
-        return int(self.concursos[-1]) if self.n_contests > 0 else 0
+        return int(self.concursos[-1]) if self.n_contests else 0
 
     @property
     def last_data(self):
-        return self.contests[-1]['data'] if self.n_contests > 0 else ""
+        return self.contests[-1]['data'] if self.n_contests else ""
 
 
-def load_dataset(csv_path=None):
-    if csv_path is None:
-        csv_path = find_default_csv()
-    if not csv_path or not os.path.isfile(csv_path):
-        raise FileNotFoundError("Arquivo resultados_lotofacil.csv não encontrado.")
-    with open(csv_path, 'r', encoding='utf-8-sig', errors='replace') as f:
+def load_dataset(path=None):
+    if path is None:
+        path = find_default_csv()
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError("CSV não encontrado.")
+    with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
         sample = f.read(4096)
     delim = ';' if sample.count(';') > sample.count(',') else ','
 
     contests, seen = [], set()
-    rejected = 0
-    duplicates = 0
-    with open(csv_path, 'r', encoding='utf-8-sig', errors='replace') as f:
+    rejected = duplicates = bad_dates = 0
+    with open(path, 'r', encoding='utf-8-sig', errors='replace') as f:
         reader = csv.reader(f, delimiter=delim)
         schema = None
         for row in reader:
             if not row or all(c.strip() == "" for c in row):
                 continue
             if schema is None:
-                schema = _detect_csv_schema(row)
-                if schema['has_header']:
+                schema = _detect_schema(row)
+                if schema['hdr']:
                     continue
-            parsed, err = _parse_strict_row(row, schema)
-            if err is not None:
+            parsed, err = _parse_row(row, schema)
+            if err:
                 rejected += 1
                 continue
             if parsed['concurso'] in seen:
                 duplicates += 1
                 continue
+            if not _valid_date(parsed['data']):
+                bad_dates += 1
             seen.add(parsed['concurso'])
             contests.append(parsed)
     contests.sort(key=lambda c: c['concurso'])
     if duplicates:
-        print(f"[AVISO] {duplicates} concursos duplicados ignorados.")
-    return ContestDataset(contests, csv_path=csv_path), rejected
+        print(f"[AVISO] {duplicates} duplicados ignorados.")
+    if bad_dates:
+        print(f"[AVISO] {bad_dates} datas com formato não reconhecido.")
+    return ContestDataset(contests, path), rejected
 
 
-def validate_dataset(ds: ContestDataset):
+def validate_dataset(ds):
     if ds.n_contests < MIN_CONTESTS:
-        raise ValueError(f"Histórico curto demais ({ds.n_contests}); mínimo {MIN_CONTESTS}.")
-    assert np.all(ds.drawn_mat.sum(axis=1) == 15), "Linha com nº de sorteadas != 15"
-    assert np.all(ds.absent_mat.sum(axis=1) == 10), "Linha com nº de ausentes != 10"
-    assert np.all(ds.absent_masks > 0), "Bitmask de ausentes zerada"
+        raise ValueError(f"Histórico curto ({ds.n_contests}); mínimo {MIN_CONTESTS}.")
+    assert np.all(ds.drawn_mat.sum(axis=1) == 15)
+    assert np.all(ds.absent_mat.sum(axis=1) == 10)
     gaps = np.diff(ds.concursos)
     n_gaps = int(np.sum(gaps != 1))
-    if n_gaps > 0:
-        print(f"[AVISO] {n_gaps} lacuna(s) na sequência de concursos.")
-    return True
-
-
-def mask_to_tuple(mask: int):
-    return tuple(d for d in range(1, 26) if (mask >> (d - 1)) & 1)
-
-
-def tuple_to_mask(nums):
-    m = 0
-    for d in nums:
-        m |= (1 << (d - 1))
-    return m
-
-
-def damped_lift(obs, expected, min_exp=MIN_EXPECTED, cap=LIFT_CAP):
-    lift_raw = (obs + 0.5) / (expected + 0.5)
-    if expected >= min_exp:
-        return min(cap, lift_raw)
-    w = max(0.0, expected / min_exp)
-    return min(cap, w * lift_raw + (1.0 - w) * 1.0)
-
-
-# ============================================================
-# FONTE ÚNICA (F3: valida entrada)
-# ============================================================
-def count_seed_occurrences(ds, seed_tuple, validate=True):
-    if validate:
-        seed_tuple = SeedCompositionAnalyzer.validate_seed(seed_tuple)
-    elif not seed_tuple:
-        return 0
-    seed_mask = tuple_to_mask(seed_tuple)
-    return int(np.sum((ds.absent_masks & seed_mask) == seed_mask))
-
-
-# ============================================================
-# MÓDULO 1: PERFIL INDIVIDUAL
-# ============================================================
-class AdvancedIndividualProfiler:
-    DEFAULT_WEIGHTS = {'w_hist': 0.20, 'w_rec': 0.25, 'w_atraso': 0.20, 'w_markov': 0.20, 'w_ciclo': 0.15}
-
-    def __init__(self, ds, weights=None):
-        self.ds = ds
-        self.weights = dict(self.DEFAULT_WEIGHTS)
-        if weights:
-            self.weights.update(weights)
-
-    @staticmethod
-    def _zscore(arr):
-        arr = np.asarray(arr, dtype=np.float64)
-        sd = float(np.std(arr))
-        return (arr - float(np.mean(arr))) / (sd if sd > 1e-9 else 1.0)
-
-    def analyze(self):
-        T = self.ds.n_contests
-        abs_m = self.ds.absent_mat
-
-        seen = np.zeros(25, dtype=np.int8)
-        for t in range(T):
-            seen |= abs_m[t]
-            if int(np.sum(seen)) == 25:
-                seen[:] = 0
-        cycle_missing = (1 - seen).astype(np.float64)
-
-        raw = []
-        F_vec = np.zeros(25); R_vec = np.zeros(25); A_vec = np.zeros(25)
-        M_vec = np.zeros(25); C_vec = np.zeros(25)
-
-        for idx in range(25):
-            col = abs_m[:, idx]
-            pos = np.where(col == 1)[0]
-            cnt = int(pos.size)
-            f_hist = cnt / T
-            pressao_hist = f_hist - THEO_P_ABSENT
-
-            f10 = float(np.mean(col[-min(10, T):]))
-            f20 = float(np.mean(col[-min(20, T):]))
-            f50 = float(np.mean(col[-min(50, T):]))
-            f100 = float(np.mean(col[-min(100, T):]))
-            aceleracao = f10 - f50
-            tendencia_movel = f20 - f100
-
-            last_t = int(pos[-1]) if cnt > 0 else -1
-            delay_abs = (T - 1) - last_t
-            if cnt >= 2:
-                gaps = np.diff(pos).astype(np.float64)
-                mean_gap = float(np.mean(gaps))
-                std_gap = float(np.std(gaps, ddof=1)) if gaps.size >= 2 else 0.0
-                med_gap = float(np.median(gaps))
-                p90_gap = float(np.percentile(gaps, 90))
-            else:
-                mean_gap, std_gap, med_gap, p90_gap = 0.0, 0.0, 0.0, 0.0
-
-            prev, nxt = col[:-1], col[1:]
-            st_atual = int(col[-1])
-            n_st = int(np.sum(prev == st_atual))
-            alpha_m = 1.0
-            p_trans_atual = ((float(np.sum((prev == st_atual) & (nxt == 1))) + alpha_m)
-                             / (n_st + 2.0 * alpha_m))
-
-            F_vec[idx] = pressao_hist
-            R_vec[idx] = 0.45 * (f20 - 0.40) + 0.35 * (f50 - 0.40) + 0.20 * aceleracao
-            base_gap = med_gap if med_gap > 0 else max(0.5, mean_gap)
-            A_vec[idx] = delay_abs / max(0.5, base_gap)
-            M_vec[idx] = p_trans_atual - 0.40
-            C_vec[idx] = cycle_missing[idx]
-
-            raw.append({
-                'dezena': idx + 1, 'f_hist': f_hist, 'pressao_hist': pressao_hist,
-                'f10': f10, 'f20': f20, 'f50': f50, 'f100': f100,
-                'delay_abs': delay_abs, 'mean_gap': mean_gap, 'med_gap': med_gap,
-                'p90_gap': p90_gap, 'std_gap': std_gap,
-                'n_gaps': int(max(0, cnt - 1)),
-                'aceleracao': aceleracao, 'tendencia_movel': tendencia_movel,
-                'estado_atual': 'Ausente' if st_atual == 1 else 'Sorteada',
-                'p_trans_atual': p_trans_atual, 'n_trans_estado': n_st,
-                'falta_no_ciclo': bool(cycle_missing[idx] == 1.0),
-                'F_raw': float(F_vec[idx]), 'R_raw': float(R_vec[idx]),
-                'A_raw': float(A_vec[idx]), 'M_raw': float(M_vec[idx]),
-                'C_raw': float(C_vec[idx]),
-            })
-
-        w = self.weights
-        zF, zR, zA, zM, zC = (
-            self._zscore(F_vec), self._zscore(R_vec), self._zscore(A_vec),
-            self._zscore(M_vec), self._zscore(C_vec)
-        )
-        contribs = {
-            'wF': w['w_hist'] * zF, 'wR': w['w_rec'] * zR, 'wA': w['w_atraso'] * zA,
-            'wM': w['w_markov'] * zM, 'wC': w['w_ciclo'] * zC,
-        }
-        scores = sum(contribs.values())
-        op_scores = 1.0 / (1.0 + np.exp(-scores))
-
-        for idx, r in enumerate(raw):
-            r['score_raw'] = float(scores[idx])
-            r['score_op'] = float(op_scores[idx])
-            r['contrib'] = {k: float(v[idx]) for k, v in contribs.items()}
-
-        ordered_25 = sorted(raw, key=lambda r: (-r['score_op'], r['dezena']))
-        return {
-            'ordered_25': ordered_25,
-            'top10_ausencia': ordered_25[:10],
-            'top10_ocorrencia': sorted(ordered_25[-10:], key=lambda r: (r['score_op'], r['dezena'])),
-            'cycle_missing_nums': [i + 1 for i in range(25) if cycle_missing[i] == 1.0],
-            'weights': dict(w),
-        }
-
-
-# ============================================================
-# MÓDULO 2: GRUPOS AUSENTES
-# ============================================================
-class ScalableAbsentGroupAnalyzer:
-    RECENCY_LAMBDA = 0.02
-
-    def __init__(self, ds, k, recent_window=100, recency_lambda=None):
-        if not (2 <= k <= 10):
-            raise ValueError("k deve estar entre 2 e 10.")
-        self.ds = ds
-        self.k = k
-        self.recent_window = min(recent_window, ds.n_contests)
-        self.universe = comb(25, k)
-        self.p_theo = comb(25 - k, 10 - k) / comb(25, 10)
-        self.e_t = 1.0 / self.p_theo
-        self.lam = recency_lambda if recency_lambda is not None else self.RECENCY_LAMBDA
-        self._compute()
-
-    def _expected_recency_units(self):
-        T = self.ds.n_contests
-        if abs(1.0 - math.exp(-self.lam)) < 1e-12:
-            return float(T)
-        return (1.0 - math.exp(-self.lam * T)) / (1.0 - math.exp(-self.lam))
-
-    def _compute(self):
-        T = self.ds.n_contests
-        k = self.k
-        rec_start = T - self.recent_window
-
-        counts = defaultdict(int)
-        recent_counts = defaultdict(int)
-        recency_scores = defaultdict(float)
-        last_t = {}
-        n_gaps = defaultdict(int)
-        sum_gap = defaultdict(float)
-        sum_gap2 = defaultdict(float)
-        max_gap = defaultdict(int)
-
-        for t, ab in enumerate(self.ds.absent_lists):
-            bits = [1 << (d - 1) for d in ab]
-            is_rec = (t >= rec_start)
-            weight = math.exp(-self.lam * (T - 1 - t))
-            for comb_bits in combinations(bits, k):
-                m = 0
-                for b in comb_bits:
-                    m |= b
-                counts[m] += 1
-                if is_rec:
-                    recent_counts[m] += 1
-                recency_scores[m] += weight
-                prev = last_t.get(m, -1)
-                if prev >= 0:
-                    gap = t - prev
-                    n_gaps[m] += 1
-                    sum_gap[m] += gap
-                    sum_gap2[m] += gap * gap
-                    if gap > max_gap[m]:
-                        max_gap[m] = gap
-                last_t[m] = t
-
-        self.counts = counts
-        self.recent_counts = recent_counts
-        self.recency_scores = recency_scores
-        self.last_t = last_t
-        self.n_gaps = n_gaps
-        self.sum_gap = sum_gap
-        self.max_gap = max_gap
-        self.expected_recency = self._expected_recency_units()
-
-        self.cv_map = {}
-        for m, ng in n_gaps.items():
-            if ng < 6:
-                continue
-            mu = sum_gap[m] / ng
-            var = max(0.0, (sum_gap2[m] / ng) - mu * mu)
-            std = math.sqrt(var * ng / (ng - 1.0))
-            self.cv_map[m] = std / max(1e-9, mu)
-
-    def rankings(self, cycle_missing_mask=0, top_n=10):
-        T = self.ds.n_contests
-        items = []
-        for m, cnt in self.counts.items():
-            rec = self.recent_counts.get(m, 0)
-            rec_exp = self.recency_scores.get(m, 0.0)
-            lt = self.last_t[m]
-            delay = (T - 1) - lt
-            ng = self.n_gaps.get(m, 0)
-            mean_g = (self.sum_gap[m] / ng) if ng > 0 else None
-            max_g = self.max_gap.get(m, None)
-            cv = self.cv_map.get(m, None)
-            cyc_compat = bin(m & cycle_missing_mask).count("1") if cycle_missing_mask else 0
-
-            lift_hist = damped_lift(cnt, T * self.p_theo)
-            lift_rec = damped_lift(rec, self.recent_window * self.p_theo)
-            lift_exp = damped_lift(rec_exp, self.p_theo * self.expected_recency)
-            delay_norm = min(3.0, delay / self.e_t) if self.e_t < 1e6 else 0.0
-            cyc_norm = cyc_compat / self.k
-
-            op_score = (0.30 * lift_hist + 0.25 * lift_rec + 0.15 * lift_exp +
-                        0.20 * delay_norm + 0.10 * cyc_norm)
-
-            items.append({
-                'mask': m, 'combo': mask_to_tuple(m),
-                'count': cnt, 'freq_rec': rec, 'rec_exp': rec_exp,
-                'lift_hist': lift_hist, 'lift_rec': lift_rec, 'lift_exp': lift_exp,
-                'delay': delay, 'delay_norm': delay_norm,
-                'cyc_compat': cyc_compat, 'cyc_norm': cyc_norm,
-                'last_conc': int(self.ds.concursos[lt]),
-                'mean_gap': mean_g, 'max_gap': max_g,
-                'n_gaps': ng, 'cv': cv, 'op_score': op_score,
-            })
-
-        by_rec = sorted(items, key=lambda x: (-x['count'], x['delay']))[:top_n]
-        by_recent = sorted(items, key=lambda x: (-x['freq_rec'], -x['count']))[:top_n]
-        by_rec_exp = sorted(items, key=lambda x: (-x['rec_exp'], -x['count']))[:top_n]
-        by_stab = sorted([x for x in items if x['cv'] is not None],
-                         key=lambda x: (x['cv'], -x['count']))[:top_n]
-        by_op = sorted(items, key=lambda x: (-x['op_score'], -x['count']))[:top_n]
-
-        return {
-            'k': self.k, 'universe': self.universe,
-            'observed_unique': len(items),
-            'p_theo': self.p_theo, 'e_t': self.e_t,
-            'by_recorrencia': by_rec, 'by_recente': by_recent,
-            'by_rec_exp': by_rec_exp, 'by_estabilidade': by_stab,
-            'by_operacional': by_op,
-        }
-
-
-# ============================================================
-# COMPOSIÇÃO
-# ============================================================
-class SeedCompositionAnalyzer:
-    def __init__(self, ds):
-        self.ds = ds
-        self._global_freq = None
-        self._global_pair_freq = None
-
-    def _ensure_global_stats(self):
-        if self._global_pair_freq is not None:
-            return
-        gf = Counter(); gpf = Counter()
-        for ab in self.ds.absent_lists:
-            for d in ab:
-                gf[d] += 1
-            for p in combinations(ab, 2):
-                gpf[p] += 1
-        self._global_freq = gf
-        self._global_pair_freq = gpf
-
-    @staticmethod
-    def validate_seed(seed_nums):
-        try:
-            nums = tuple(int(x) for x in seed_nums)
-        except (TypeError, ValueError):
-            raise ValueError("Semente deve conter apenas inteiros.")
-        if len(nums) < 2 or len(nums) > 10:
-            raise ValueError("Semente deve ter entre 2 e 10 dezenas.")
-        if len(set(nums)) != len(nums):
-            raise ValueError("Semente contém dezenas duplicadas.")
-        if any(n < 1 or n > 25 for n in nums):
-            raise ValueError("Dezenas devem estar entre 1 e 25.")
-        return tuple(sorted(nums))
-
-    def compose(self, seed_nums, top_n=8, min_support=3):
-        seed_nums = self.validate_seed(seed_nums)
-        if top_n <= 0:
-            raise ValueError("top_n deve ser positivo.")
-        if min_support < 1:
-            raise ValueError("min_support deve ser >= 1.")
-
-        self._ensure_global_stats()
-        T = self.ds.n_contests
-        seed_mask = tuple_to_mask(seed_nums)
-        seed_set = set(seed_nums)
-        matched = count_seed_occurrences(self.ds, seed_nums, validate=False)
-
-        co_single = Counter(); co_pair = Counter()
-        for m, ab in zip(self.ds.absent_masks, self.ds.absent_lists):
-            if (int(m) & seed_mask) == seed_mask:
-                rem = [d for d in ab if d not in seed_set]
-                for d in rem:
-                    co_single[d] += 1
-                for p in combinations(rem, 2):
-                    co_pair[p] += 1
-
-        nums_stats = []
-        if matched > 0:
-            for d, c in co_single.items():
-                if c < min_support:
-                    continue
-                p_cond = c / matched
-                p_glob = self._global_freq[d] / T
-                expected = matched * p_glob
-                nums_stats.append({
-                    'dezena': d, 'count': c, 'support': matched,
-                    'p_cond': p_cond, 'p_global': p_glob,
-                    'expected': expected,
-                    'lift': p_cond / p_glob if p_glob > 1e-9 else 0.0,
-                    'lift_smoothed': damped_lift(c, expected),
-                })
-            nums_stats.sort(key=lambda x: (-x['lift_smoothed'], -x['count']))
-            nums_stats = nums_stats[:top_n]
-
-        pairs_stats = []
-        if matched > 0:
-            for (a, b), c in co_pair.items():
-                if c < min_support:
-                    continue
-                p_cond = c / matched
-                p_glob = self._global_pair_freq[(a, b)] / T
-                expected = matched * p_glob
-                pairs_stats.append({
-                    'par': (a, b), 'count': c, 'support': matched,
-                    'p_cond': p_cond, 'p_global': p_glob,
-                    'expected': expected,
-                    'lift': p_cond / p_glob if p_glob > 1e-9 else 0.0,
-                    'lift_smoothed': damped_lift(c, expected),
-                })
-            pairs_stats.sort(key=lambda x: (-x['lift_smoothed'], -x['count']))
-            pairs_stats = pairs_stats[:top_n]
-
-        return {
-            'seed': seed_nums, 'matched_draws': matched,
-            'pct_draws': (100.0 * matched / T) if T > 0 else 0.0,
-            'top_complement_nums': nums_stats,
-            'top_complement_pairs': pairs_stats,
-            'min_support': min_support,
-        }
-
-
-# ============================================================
-# MÓDULO 3: TRANSIÇÕES
-# ============================================================
-class SetTransitionAnalyzer:
-    def __init__(self, ds):
-        self.ds = ds
-
-    def analyze(self):
-        T = self.ds.n_contests
-        abs_sets = [set(ab) for ab in self.ds.absent_lists]
-
-        inter_sizes = np.zeros(T - 1, dtype=np.int32)
-        jaccards = np.zeros(T - 1, dtype=np.float64)
-        hammings = np.zeros(T - 1, dtype=np.int32)
-        rep_pairs = Counter(); rep_trios = Counter()
-
-        for t in range(1, T):
-            inter = sorted(abs_sets[t] & abs_sets[t - 1])
-            k_int = len(inter)
-            inter_sizes[t - 1] = k_int
-            jaccards[t - 1] = k_int / (20.0 - k_int)
-            hammings[t - 1] = 2 * (10 - k_int)
-            if k_int >= 2:
-                for p in combinations(inter, 2):
-                    rep_pairs[p] += 1
-            if k_int >= 3:
-                for tr in combinations(inter, 3):
-                    rep_trios[tr] += 1
-
-        multi_mem = {}
-        for w in (2, 3, 5, 10):
-            w_eff = min(w, T)
-            union_w = set().union(*abs_sets[-w_eff:])
-            freq_w = Counter()
-            for s in abs_sets[-w_eff:]:
-                for d in s:
-                    freq_w[d] += 1
-            multi_mem[w] = {'unique_absent': len(union_w), 'top_nums': freq_w.most_common(10)}
-
-        return {
-            'inter_mean': float(np.mean(inter_sizes)),
-            'inter_std': float(np.std(inter_sizes, ddof=1)),
-            'inter_theo': 4.00,
-            'inter_dist': dict(sorted(Counter(inter_sizes.tolist()).items())),
-            'jaccard_mean': float(np.mean(jaccards)),
-            'hamming_mean': float(np.mean(hammings)),
-            'last_inter_count': int(inter_sizes[-1]),
-            'last_inter_nums': sorted(abs_sets[-1] & abs_sets[-2]),
-            'top_repeated_pairs': rep_pairs.most_common(8),
-            'top_repeated_trios': rep_trios.most_common(6),
-            'multi_memory': multi_mem,
-            'last_absent_set': sorted(abs_sets[-1]),
-        }
-
-
-# ============================================================
-# MÓDULO 04 — INTEGRADO
-# ============================================================
-def _diverse_pick(candidates, n=5, max_overlap=6):
-    """F5: retorna (picked, stats)."""
-    picked = []
-    rejected_overlap = 0
-    for cand in candidates:
-        if len(picked) >= n:
+    if n_gaps:
+        print(f"[AVISO] {n_gaps} lacuna(s) na sequência.")
+    # H9: classes isoladas no início do histórico?
+    for w in (50, 100, 200):
+        if ds.n_contests < w:
+            continue
+        s = ds.absent_mat[:w].sum(axis=0)
+        if (s == 0).any() or (s == w).any():
+            print(f"[AVISO] Janela inicial de {w} concursos com classe isolada "
+                  f"(dezena nunca ausente ou sempre ausente).")
             break
-        if all(len(set(cand['combo']) & set(p['combo'])) <= max_overlap for p in picked):
-            picked.append(cand)
-        else:
-            rejected_overlap += 1
-    return picked, {
-        'requested': n, 'selected': len(picked),
-        'rejected_overlap': rejected_overlap,
-        'max_overlap': max_overlap,
-        'exhausted': len(picked) < n,
-    }
 
 
-class IntegratedAbsenceIntelligence:
-    LEVELS = (2, 3, 4, 5, 6)
-    LEVEL_WEIGHTS = {2: 0.30, 3: 0.30, 4: 0.20, 5: 0.10, 6: 0.10}
-    INDIVIDUAL_WEIGHT = 0.55
-    COMBINATORIAL_WEIGHT = 0.45
+# ============================================================
+# HIPERGEOMÉTRICO
+# ============================================================
+def hypergeom_pmf(k, h, K=10, N=25):
+    if h < 0 or h > k or h > K or (k - h) > (N - K):
+        return 0.0
+    return comb(K, h) * comb(N - K, k - h) / comb(N, k)
 
-    def __init__(self, ds, individual_profile=None, k_analyzers=None):
+
+def hypergeom_mean(k, K=10, N=25):
+    return k * K / N
+
+
+def hypergeom_std(k, K=10, N=25):
+    p = K / N
+    return math.sqrt(k * p * (1 - p) * (N - k) / (N - 1))
+
+
+# ============================================================
+# FEATURE ENGINE (H1: transições corrigidas)
+# ============================================================
+class AbsenceFeatureEngine:
+    FEATURES = [
+        'freq_5', 'freq_10', 'freq_20', 'freq_50', 'freq_100', 'freq_global',
+        'delay_abs', 'mean_gap', 'median_gap', 'gap_cv',
+        'trend_10_20', 'trend_10_50',
+        'p_abs_after_drawn', 'p_abs_after_absent',
+        'state_current',
+    ]
+
+    def __init__(self, ds):
         self.ds = ds
-        self.individual = individual_profile
-        self.k_analyzers = dict(k_analyzers) if k_analyzers else {}
-        self._k_rankings = {}
+        self._precompute()
 
-    def _ensure_individual(self):
-        if self.individual is None:
-            self.individual = AdvancedIndividualProfiler(self.ds).analyze()
-        return self.individual
+    def _precompute(self):
+        T = self.ds.n_contests
+        abs_m = self.ds.absent_mat.astype(np.int32)
 
-    def _get_ranking(self, k, top_n):
-        key = (k, top_n)
-        if key not in self._k_rankings:
-            if k not in self.k_analyzers:
-                self.k_analyzers[k] = ScalableAbsentGroupAnalyzer(self.ds, k)
-            self._k_rankings[key] = self.k_analyzers[k].rankings(top_n=top_n)
-        return self._k_rankings[key]
+        self.cum_abs = np.vstack([
+            np.zeros((1, 25), dtype=np.int32),
+            np.cumsum(abs_m, axis=0)
+        ]).astype(np.int32)
 
-    def consolidate(self, top_n_per_level=100, standardize_comb=False):
-        self._ensure_individual()
-        ind_scores = {r['dezena']: r['score_op'] for r in self.individual['ordered_25']}
-        vals = np.array([ind_scores[d] for d in ALL_NUMS])
-        mu, sd = vals.mean(), vals.std() or 1.0
-        z_ind = {d: (ind_scores[d] - mu) / sd for d in ALL_NUMS}
+        last_absent = np.full((T + 1, 25), -1, dtype=np.int32)
+        for t in range(T):
+            last_absent[t + 1] = last_absent[t]
+            last_absent[t + 1][abs_m[t] == 1] = t
+        self.last_absent = last_absent
 
-        level_best = {}
-        for k in self.LEVELS:
-            rk = self._get_ranking(k, top_n=top_n_per_level)
-            groups = rk.get('by_operacional', [])[:top_n_per_level]
-            best = {d: 0.0 for d in ALL_NUMS}
-            best_group = {d: None for d in ALL_NUMS}
-            for g in groups:
-                sc = g['op_score']
-                for d in g['combo']:
-                    if sc > best[d]:
-                        best[d] = sc
-                        best_group[d] = g['combo']
-            level_best[k] = {'score': best, 'group': best_group}
+        self.gaps_by_dezena = {}
+        for d in range(25):
+            pos = np.where(abs_m[:, d] == 1)[0]
+            if len(pos) >= 2:
+                self.gaps_by_dezena[d] = (pos[1:], np.diff(pos))
+            else:
+                self.gaps_by_dezena[d] = (np.array([], dtype=np.int32),
+                                          np.array([], dtype=np.int32))
 
-        # F6: componente combinatório bruto
-        comb_raw = {
-            d: sum(self.LEVEL_WEIGHTS[k] * level_best[k]['score'][d] for k in self.LEVELS)
-            for d in ALL_NUMS
-        }
-        # Padronização opcional do componente combinatório
-        if standardize_comb:
-            comb_arr = np.array([comb_raw[d] for d in ALL_NUMS])
-            c_mu, c_sd = float(comb_arr.mean()), float(comb_arr.std()) or 1.0
-            comb_z = {d: (comb_raw[d] - c_mu) / c_sd for d in ALL_NUMS}
+        # H1: trans_after_*[t] conta transições (i-1→i) para i ∈ [1,t].
+        # Para prever concurso c, usamos [c-1] (não [c]) para evitar vazamento.
+        trans_after_drawn = np.zeros((T + 1, 25), dtype=np.int32)
+        trans_after_absent = np.zeros((T + 1, 25), dtype=np.int32)
+        for t in range(1, T):
+            trans_after_drawn[t] = trans_after_drawn[t - 1]
+            trans_after_absent[t] = trans_after_absent[t - 1]
+            prev_state = abs_m[t - 1]
+            curr_state = abs_m[t]
+            trans_after_drawn[t][(prev_state == 0) & (curr_state == 1)] += 1
+            trans_after_absent[t][(prev_state == 1) & (curr_state == 1)] += 1
+        self.trans_after_drawn = trans_after_drawn
+        self.trans_after_absent = trans_after_absent
+
+    def compute_features(self, cutoff):
+        c = cutoff
+        if c < 1:
+            raise ValueError("cutoff >= 1")
+        abs_m = self.ds.absent_mat.astype(np.int32)
+        cum = self.cum_abs
+        F = np.zeros((25, len(self.FEATURES)), dtype=np.float64)
+
+        for i, w in enumerate([5, 10, 20, 50, 100]):
+            start = max(0, c - w)
+            win = c - start
+            F[:, i] = (cum[c] - cum[start]) / win if win > 0 else 0.0
+        F[:, 5] = cum[c] / c
+        F[:, 6] = c - 1 - self.last_absent[c]
+
+        for d in range(25):
+            end_idx, gaps = self.gaps_by_dezena[d]
+            g = gaps[end_idx < c]
+            if len(g):
+                F[d, 7] = g.mean()
+                F[d, 8] = np.median(g)
+                F[d, 9] = g.std() / g.mean() if g.mean() > 1e-9 else 0.0
+            else:
+                F[d, 7] = F[d, 8] = F[d, 9] = 0.0
+
+        F[:, 10] = F[:, 1] - F[:, 2]
+        F[:, 11] = F[:, 1] - F[:, 3]
+
+        # H1: [c-1] — inclui transições até (c-2→c-1), exclui (c-1→c)
+        if c >= 2:
+            drawn_count = (c - 1) - cum[c - 1]
+            absent_count = cum[c - 1]
+            with np.errstate(divide='ignore', invalid='ignore'):
+                F[:, 12] = np.where(drawn_count > 0,
+                                    self.trans_after_drawn[c - 1] / np.maximum(drawn_count, 1),
+                                    THEO_P_ABSENT)
+                F[:, 13] = np.where(absent_count > 0,
+                                    self.trans_after_absent[c - 1] / np.maximum(absent_count, 1),
+                                    THEO_P_ABSENT)
         else:
-            comb_z = comb_raw
+            F[:, 12] = F[:, 13] = THEO_P_ABSENT
 
-        integrated = {}
-        for d in ALL_NUMS:
-            total = (self.INDIVIDUAL_WEIGHT * z_ind[d]
-                     + self.COMBINATORIAL_WEIGHT * comb_z[d])
-            integrated[d] = {
-                'dezena': d, 'z_individual': z_ind[d],
-                'comb_raw': comb_raw[d], 'comb_component': comb_z[d],
-                'best_by_level': {
-                    k: {'score': level_best[k]['score'][d],
-                        'group': level_best[k]['group'][d]}
-                    for k in self.LEVELS
-                },
-                'integrated_score': total,
-            }
+        F[:, 14] = abs_m[c - 1] if c >= 1 else 0
+        return F
 
-        ordered = sorted(integrated.values(), key=lambda x: -x['integrated_score'])
-        return {
-            'ordered': ordered, 'top_10': ordered[:10],
-            'level_weights': dict(self.LEVEL_WEIGHTS),
-            'individual_weight': self.INDIVIDUAL_WEIGHT,
-            'combinatorial_weight': self.COMBINATORIAL_WEIGHT,
-            'standardize_comb': standardize_comb,
-            'top_n_per_level': top_n_per_level,
-        }
-
-    def _score_candidates(self, seed_top, score_map):
-        scored = []
-        for combo in combinations(sorted(seed_top), 10):
-            s = sum(score_map[d] for d in combo)
-            scored.append({'combo': combo, 'score_sum': s, 'score_mean': s / 10.0})
-        scored.sort(key=lambda x: -x['score_sum'])
-        return scored
-
-    def _enrich(self, top, cons):
-        for i, c in enumerate(top):
-            details = []
-            level_contrib = {k: 0.0 for k in self.LEVELS}
-            for d in c['combo']:
-                r = next(x for x in cons['ordered'] if x['dezena'] == d)
-                details.append({
-                    'dezena': d, 'z_ind': r['z_individual'],
-                    'comb': r['comb_component'], 'score': r['integrated_score'],
-                })
-                for k in self.LEVELS:
-                    level_contrib[k] += r['best_by_level'][k]['score']
-            c['dezenas'] = details
-            c['level_contrib'] = level_contrib
-            c['overlap_with_prev'] = [
-                len(set(c['combo']) & set(top[j]['combo'])) for j in range(i)
-            ]
-        return top
-
-    def candidate_structures(self, n_top=12, n_candidates=10, diverse=False,
-                             max_overlap=6, standardize_comb=False):
-        cons = self.consolidate(standardize_comb=standardize_comb)
-        if n_top < 10:
-            raise ValueError("n_top precisa ser >= 10.")
-        seed_top = [r['dezena'] for r in cons['ordered'][:n_top]]
-        score_map = {r['dezena']: r['integrated_score'] for r in cons['ordered']}
-
-        candidates = self._score_candidates(seed_top, score_map)
-        div_stats = None
-        if diverse:
-            top, div_stats = _diverse_pick(candidates, n_candidates, max_overlap)
-        else:
-            top = candidates[:n_candidates]
-
-        top = self._enrich(top, cons)
-        return {
-            'pool': seed_top, 'candidates': top,
-            'total_generated': len(candidates),
-            'diverse': diverse,
-            'max_overlap': max_overlap if diverse else None,
-            'div_stats': div_stats,
-            'consolidated': cons,
-        }
-
-    def compare_pools(self, pool_sizes=(10, 11, 12, 13, 14, 15), n_candidates=5):
-        cons = self.consolidate()
-        score_map = {r['dezena']: r['integrated_score'] for r in cons['ordered']}
-        results = []
-        for ps in pool_sizes:
-            if ps < 10 or ps > 25:
-                continue
-            pool = [r['dezena'] for r in cons['ordered'][:ps]]
-            cands = self._score_candidates(pool, score_map)
-            top = cands[:n_candidates]
-            results.append({
-                'pool_size': ps, 'n_combinations': len(cands),
-                'best_score': top[0]['score_sum'] if top else 0.0,
-                'best_combo': top[0]['combo'] if top else None,
-                'top_mean': float(np.mean([c['score_sum'] for c in top])) if top else 0.0,
-            })
-        return {'results': results, 'consolidated': cons}
-
-    # F5: comparação sistemática de max_overlap
-    def diversification_comparison(self, n_top=12, n_candidates=10,
-                                   max_overlaps=(5, 6, 7, 8)):
-        cons = self.consolidate()
-        seed_top = [r['dezena'] for r in cons['ordered'][:n_top]]
-        score_map = {r['dezena']: r['integrated_score'] for r in cons['ordered']}
-        all_cands = self._score_candidates(seed_top, score_map)
-
-        results = []
-        for mo in max_overlaps:
-            picked, stats = _diverse_pick(all_cands, n_candidates, mo)
-            results.append({
-                'max_overlap': mo, 'stats': stats,
-                'top_combo': picked[0]['combo'] if picked else None,
-                'top_score': picked[0]['score_sum'] if picked else None,
-                'combos': [p['combo'] for p in picked],
-            })
-        return {'results': results, 'n_pool': len(seed_top)}
-
-    # F7: sensibilidade ao corte top_n_per_level
-    def sensitivity_top_n(self, top_n_values=(50, 100, 250, 500)):
-        results = {}
-        for n in top_n_values:
-            cons = self.consolidate(top_n_per_level=n)
-            results[n] = {
-                'top10': [r['dezena'] for r in cons['top_10']],
-                'top20': [r['dezena'] for r in cons['ordered'][:20]],
-            }
-        baseline = 100 if 100 in results else top_n_values[0]
-        base_top10 = set(results[baseline]['top10'])
-        base_top20 = set(results[baseline]['top20'])
-        for n in top_n_values:
-            results[n]['overlap_10_vs_base'] = len(base_top10 & set(results[n]['top10']))
-            results[n]['overlap_20_vs_base'] = len(base_top20 & set(results[n]['top20']))
-            results[n]['is_baseline'] = (n == baseline)
-        return {'baseline': baseline, 'results': results}
-
-    # F6: comparação com/sem padronização combinatória
-    def compare_standardization(self, top_n_per_level=100):
-        cons_raw = self.consolidate(top_n_per_level, standardize_comb=False)
-        cons_std = self.consolidate(top_n_per_level, standardize_comb=True)
-        top_raw = [r['dezena'] for r in cons_raw['top_10']]
-        top_std = [r['dezena'] for r in cons_std['top_10']]
-        overlap = set(top_raw) & set(top_std)
-        return {
-            'top10_raw': top_raw, 'top10_std': top_std,
-            'overlap_count': len(overlap),
-            'overlap_pct': 100.0 * len(overlap) / 10,
-            'cons_raw': cons_raw, 'cons_std': cons_std,
-        }
+    def compute_batch(self, cutoffs):
+        out = np.zeros((len(cutoffs), 25, len(self.FEATURES)), dtype=np.float64)
+        for i, c in enumerate(cutoffs):
+            out[i] = self.compute_features(c)
+        return out
 
 
 # ============================================================
-# F4: INTEGRIDADE E F2: VALIDAÇÃO CRUZADA
+# H2: TESTE DE VAZAMENTO
 # ============================================================
-def test_integrity(ds):
-    """Confere se mask_to_tuple(mask) == absent_list para todas as linhas."""
-    print("\n[F4. INTEGRIDADE MÁSCARAS ↔ LISTAS AUSENTES]")
-    errors = 0
-    for t in range(ds.n_contests):
-        if mask_to_tuple(int(ds.absent_masks[t])) != tuple(ds.absent_lists[t]):
-            errors += 1
-            if errors <= 3:
-                print(f"  ✘ t={t}: mask→{mask_to_tuple(int(ds.absent_masks[t]))} "
-                      f"vs list→{ds.absent_lists[t]}")
-    if errors == 0:
-        print(f"  ✔ {ds.n_contests} linhas consistentes.")
-    else:
-        print(f"  ✘ {errors} divergência(s).")
-    return errors == 0
-
-
-def assert_consistency(ds, full_k=(2, 3), sampled_k=(4, 5, 6),
-                       sample_size=20, seed=42):
+def test_no_leakage(ds, cutoff, verbose=False):
     """
-    F1: usa len(ag.counts), não ag.observed_unique.
-    F2: k=2 e k=3 COMPLETOS; k=4..6 amostrados; sementes aleatórias nunca
-        observadas devem retornar count_seed_occurrences = ag.counts.get(mask, 0) = 0.
+    Compara features em cutoff usando dataset completo vs dataset truncado
+    em [0, cutoff). Se não houver vazamento, devem coincidir.
     """
-    print("\n[F2. VALIDAÇÃO CRUZADA — grupos vs. composição]")
-    rng = random.Random(seed)
-    ok = True
+    fe_full = AbsenceFeatureEngine(ds)
+    feats_full = fe_full.compute_features(cutoff).copy()
 
-    for k in full_k:
-        ag = ScalableAbsentGroupAnalyzer(ds, k)
-        items = list(ag.counts.items())
-        n = len(items)
-        errors = 0
-        for mask, cnt in items:
-            direct = count_seed_occurrences(ds, mask_to_tuple(mask), validate=False)
-            if cnt != direct:
-                errors += 1
-                if errors <= 3:
-                    print(f"    ✘ k={k} seed={mask_to_tuple(mask)} ag={cnt} vs {direct}")
-        # sementes negativas (amostra de C(25,k) fora de ag.counts)
-        all_combos = list(combinations(ALL_NUMS, k))
-        if len(all_combos) > 300:
-            neg_sample = rng.sample(all_combos, 100)
-        else:
-            neg_sample = all_combos
-        for seed_t in neg_sample:
-            expected_ag = ag.counts.get(tuple_to_mask(seed_t), 0)
-            direct = count_seed_occurrences(ds, seed_t, validate=False)
-            if expected_ag != direct:
-                errors += 1
-                if errors <= 3:
-                    print(f"    ✘ k={k} neg seed={seed_t} ag={expected_ag} vs {direct}")
-        status = "✔" if errors == 0 else "✘"
-        print(f"  k={k:2d}: {n:4d} observados + {len(neg_sample):3d} negativos → {status} "
-              f"(obs={len(ag.counts)})")
-        ok = ok and (errors == 0)
+    trunc = _TruncatedDataset(ds, cutoff)
+    fe_trunc = AbsenceFeatureEngine(trunc)
+    feats_trunc = fe_trunc.compute_features(cutoff)
 
-    for k in sampled_k:
-        ag = ScalableAbsentGroupAnalyzer(ds, k)
-        items = list(ag.counts.items())
-        if not items:
-            print(f"  k={k:2d}: (sem observados)")
-            continue
-        sample = rng.sample(items, min(sample_size, len(items)))
-        errors = 0
-        for mask, cnt in sample:
-            direct = count_seed_occurrences(ds, mask_to_tuple(mask), validate=False)
-            if cnt != direct:
-                errors += 1
-        status = "✔" if errors == 0 else "✘"
-        print(f"  k={k:2d}: {len(sample):2d} amostrados → {status} (obs={len(ag.counts)})")
-        ok = ok and (errors == 0)
-
-    if ok:
-        print("  ✔ Consistência verificada.\n")
-    else:
-        print("  ✘ DIVERGÊNCIAS ENCONTRADAS.\n")
-    return ok
+    diff = float(np.abs(feats_full - feats_trunc).max())
+    if diff > 1e-9:
+        if verbose:
+            for i, fname in enumerate(AbsenceFeatureEngine.FEATURES):
+                d = float(np.abs(feats_full[:, i] - feats_trunc[:, i]).max())
+                if d > 1e-9:
+                    print(f"    LEAK: {fname} diff={d:.6e}")
+        return False, diff
+    return True, 0.0
 
 
-# ============================================================
-# F8: WALK-FORWARD BACKTEST + BASELINES
-# ============================================================
-def _simple_frequentist_baseline(ds, t_train):
-    """Prediz as 10 dezenas mais frequentemente ausentes em ds[:t_train]."""
-    freqs = ds.absent_mat[:t_train].sum(axis=0)
-    top10 = np.argsort(-freqs)[:10] + 1
-    return set(int(x) for x in top10)
-
-
-def walk_forward_backtest(ds, min_train=500, step=100, verbose=True):
-    """
-    Para cada corte t em [min_train, T-1] (passo `step`):
-      - treina perfil individual em ds[:t]
-      - prevê top10 ausência (score alto) e top10 ocorrência (score baixo)
-      - mede overlap com os conjuntos reais em t
-      - compara com baseline frequentista e teórico (aleatório)
-    """
+def run_leak_tests(ds, n_tests=5, verbose=True):
     T = ds.n_contests
-    cutoffs = list(range(min_train, T, step))
-    if not cutoffs or cutoffs[-1] != T - 1:
-        cutoffs.append(T - 1)
-
-    hits_abs = []
-    hits_draw = []
-    hits_abs_freq = []
-    hits_abs_rand = []
-    rng = random.Random(2024)
-
-    for t in cutoffs:
-        if t < min_train or t >= T:
-            continue
-        slice_ds = _DatasetSlice(ds, t)
-        prof = AdvancedIndividualProfiler(slice_ds).analyze()
-        pred_abs = set(r['dezena'] for r in prof['top10_ausencia'])
-        pred_draw = set(r['dezena'] for r in prof['top10_ocorrencia'])
-        actual_absent = set(ds.absent_lists[t])
-        actual_drawn = set(ALL_NUMS) - actual_absent
-
-        hits_abs.append(len(pred_abs & actual_absent))
-        hits_draw.append(len(pred_draw & actual_drawn))
-
-        freq_pred = _simple_frequentist_baseline(ds, t)
-        hits_abs_freq.append(len(freq_pred & actual_absent))
-
-        rand_pred = set(rng.sample(range(1, 26), 10))
-        hits_abs_rand.append(len(rand_pred & actual_absent))
-
-    res = {
-        'cutoffs': cutoffs,
-        'n_rounds': len(hits_abs),
-        'min_train': min_train, 'step': step,
-        'abs_model_mean': float(np.mean(hits_abs)) if hits_abs else 0.0,
-        'abs_model_std': float(np.std(hits_abs, ddof=1)) if len(hits_abs) > 1 else 0.0,
-        'draw_model_mean': float(np.mean(hits_draw)) if hits_draw else 0.0,
-        'abs_freq_mean': float(np.mean(hits_abs_freq)) if hits_abs_freq else 0.0,
-        'abs_random_mean': float(np.mean(hits_abs_rand)) if hits_abs_rand else 0.0,
-        'theoretical_abs': 10 * 10 / 25,   # 4.0
-        'theoretical_drawn': 10 * 15 / 25, # 6.0
-    }
+    if T < 20:
+        return True
+    cutoffs = sorted(set(int(x) for x in np.linspace(10, T - 1, n_tests).astype(int)))
+    all_ok = True
+    for c in cutoffs:
+        ok, diff = test_no_leakage(ds, c, verbose=verbose)
+        if not ok:
+            all_ok = False
+            print(f"  ✘ VAZAMENTO em cutoff={c} (diff={diff:.3e})")
     if verbose:
-        print("\n[F8. WALK-FORWARD BACKTEST]")
-        print(f"  Cortes: {res['n_rounds']} (min_train={min_train}, step={step})")
-        print(f"  Teórico aleatório (ausência): {res['theoretical_abs']:.3f}")
-        print(f"  Teórico aleatório (sorteio):  {res['theoretical_drawn']:.3f}")
-        print(f"  Modelo abs.:    {res['abs_model_mean']:.3f} ± {res['abs_model_std']:.3f}")
-        print(f"  Modelo drawn:   {res['draw_model_mean']:.3f}")
-        print(f"  Frequentista:   {res['abs_freq_mean']:.3f}")
-        print(f"  Aleatório:      {res['abs_random_mean']:.3f}")
-        delta = res['abs_model_mean'] - res['theoretical_abs']
-        print(f"  Δ modelo vs aleatório (ausência): {delta:+.3f}")
-        if abs(delta) < 0.1:
-            print("  → Sem sinal preditivo detectável acima do ruído.")
-        elif delta > 0:
-            print("  → Possível sinal positivo (verificar significância em mais testes).")
+        if all_ok:
+            print(f"  ✔ Sem vazamento em {len(cutoffs)} cutoffs (features "
+                  f"invariantes a concursos futuros).")
         else:
-            print("  → Possível anti-sinal (verificar).")
-    return res
+            print("  ✘ VAZAMENTO DETECTADO — abortar bateria.")
+    return all_ok
 
 
 # ============================================================
-# DISPLAY
+# PREDITOR (H3: padronização sempre; H4: convergência)
 # ============================================================
-def print_header(ds):
-    print("=" * 96)
-    print(f"  LOTOFÁCIL — ABSENCE INTELLIGENCE v{VERSION}")
-    print(f"  Concursos: {ds.n_contests} | Último: {ds.last_concurso} ({ds.last_data})")
-    print("  Nota: scores ranqueiam padrões históricos — não são probabilidades.")
-    print("=" * 96)
+class AbsencePredictor:
+    def __init__(self, C=1.0, max_iter=500, tol=1e-6):
+        self.C = C
+        self.max_iter = max_iter
+        self.tol = tol
+        self._mu = None
+        self._sd = None
+        self._model = None
+        self._w = None
+
+    def fit(self, X, y):
+        X = np.asarray(X, dtype=np.float64)
+        y = np.asarray(y, dtype=np.float64)
+        # H3: padronização SEMPRE (treino calcula, predict aplica)
+        self._mu = X.mean(axis=0)
+        self._sd = X.std(axis=0)
+        self._sd[self._sd < 1e-9] = 1.0
+        Xn = (X - self._mu) / self._sd
+
+        if len(np.unique(y)) < 2:
+            # Trivial
+            self._model = None
+            self._w = np.zeros(Xn.shape[1] + 1)
+            self._w[-1] = -10.0 if y.mean() == 0 else 10.0
+            return
+
+        if HAS_SKLEARN:
+            self._model = LogisticRegression(C=self.C, max_iter=self.max_iter,
+                                             solver='lbfgs')
+            self._model.fit(Xn, y)
+        else:
+            Xb = np.hstack([Xn, np.ones((len(Xn), 1))])
+            w = np.zeros(Xb.shape[1])
+            lr = 0.5
+            prev_loss = float('inf')
+            for _ in range(self.max_iter):
+                z = np.clip(Xb @ w, -30, 30)
+                p = 1.0 / (1.0 + np.exp(-z))
+                grad = Xb.T @ (p - y) / len(y)
+                grad[:-1] += w[:-1] / self.C
+                w -= lr * grad
+                # H4: monitoramento de convergência
+                eps = 1e-15
+                loss = -np.mean(y * np.log(p + eps) + (1 - y) * np.log(1 - p + eps))
+                loss += 0.5 * np.sum(w[:-1] ** 2) / self.C / len(y)
+                if abs(prev_loss - loss) < self.tol:
+                    break
+                prev_loss = loss
+            self._w = w
+
+    def predict_proba(self, X):
+        X = np.asarray(X, dtype=np.float64)
+        Xn = (X - self._mu) / self._sd
+        if HAS_SKLEARN and self._model is not None:
+            return self._model.predict_proba(Xn)[:, 1]
+        Xb = np.hstack([Xn, np.ones((len(Xn), 1))])
+        return 1.0 / (1.0 + np.exp(-np.clip(Xb @ self._w, -30, 30)))
 
 
-def print_individual_profile(prof_res):
-    print("\n[1. PERFIL INDIVIDUAL DAS 25 DEZENAS]")
-    print("Rank | Dez | Score | F.Hist | F20   | Atr | Med(gap) | Acel   | Estado    | Ciclo")
-    print("-" * 100)
-    for pos, r in enumerate(prof_res['ordered_25'], 1):
-        cyc = "FALTA" if r['falta_no_ciclo'] else "ok"
-        print(f" {pos:2d}º |  {r['dezena']:02d} | {r['score_op']:.3f} | {100*r['f_hist']:5.2f}% | "
-              f"{100*r['f20']:4.1f}% | {r['delay_abs']:3d} | {r['med_gap']:6.2f}   | "
-              f"{100*r['aceleracao']:+5.1f}% | {r['estado_atual']:<9} | {cyc}")
-    print("\n  Top 10 AUSÊNCIA:  ",
-          " · ".join(f"{r['dezena']:02d}" for r in prof_res['top10_ausencia']))
-    print("  Top 10 OCORRÊNCIA:",
-          " · ".join(f"{r['dezena']:02d}" for r in prof_res['top10_ocorrencia']))
+# ============================================================
+# EXPERIMENTOS (H5: E9, E10)
+# ============================================================
+EXPERIMENTS = {
+    'E1': {'name': 'freq_10', 'features': ['freq_10']},
+    'E2': {'name': 'freq_20', 'features': ['freq_20']},
+    'E3': {'name': 'freq_10+20', 'features': ['freq_10', 'freq_20']},
+    'E4': {'name': 'freq_10+20+50', 'features': ['freq_10', 'freq_20', 'freq_50']},
+    'E5': {'name': 'atraso+gaps', 'features': ['delay_abs', 'mean_gap', 'median_gap']},
+    'E6': {'name': 'freq+atraso', 'features': ['freq_10', 'freq_20', 'delay_abs', 'mean_gap']},
+    'E7': {'name': 'freq+atraso+transicao',
+           'features': ['freq_10', 'freq_20', 'delay_abs',
+                        'p_abs_after_drawn', 'p_abs_after_absent']},
+    'E8': {'name': 'todas', 'features': list(AbsenceFeatureEngine.FEATURES)},
+    'E9': {'name': 'freq_interm+tendencia',
+           'features': ['freq_20', 'freq_50', 'freq_100',
+                        'trend_10_20', 'trend_10_50']},
+    'E10': {'name': 'freq+estado+atraso',
+            'features': ['freq_10', 'freq_20', 'delay_abs', 'state_current']},
+}
 
 
-def _fmt_combo(combo):
-    return "-".join(f"{x:02d}" for x in combo)
+# ============================================================
+# BASELINES (H6)
+# ============================================================
+def baseline_recent_freq(ds, cutoffs, topks, window):
+    out = {k: {'hits': [], 'cutoffs': []} for k in topks}
+    for c in cutoffs:
+        start = max(0, c - window)
+        recent = ds.absent_mat[start:c].sum(axis=0)
+        # desempate determinístico por dezena
+        order = np.argsort(-recent - 0.001 * np.arange(25))
+        actual = set(np.where(ds.absent_mat[c] == 1)[0].tolist())
+        for k in topks:
+            topk = order[:k]
+            hits = len(set(topk.tolist()) & actual)
+            out[k]['hits'].append(hits)
+            out[k]['cutoffs'].append(int(c))
+    return out
 
 
-def print_group_dashboard(ds, cycle_missing_nums, k_list=(2, 3, 4, 5, 6, 7, 8, 9, 10),
-                          top_n=5, detail_k=(3, 4, 5), cache=None):
-    cyc_mask = tuple_to_mask(cycle_missing_nums)
-    print("\n[2. GRUPOS AUSENTES k=2..10]")
-    print("Tam | Universo    | Obs.   | P(k)      | E(T)     | Top 1 Op (lh, lr, atr)")
-    print("-" * 100)
-    details = {}
-    analyzers = cache if cache is not None else {}
-    for k in k_list:
+def baseline_historical_freq(ds, cutoffs, topks):
+    if not cutoffs:
+        return {k: {'hits': [], 'cutoffs': []} for k in topks}
+    min_c = min(cutoffs)
+    hist = ds.absent_mat[:min_c].sum(axis=0)
+    order = np.argsort(-hist - 0.001 * np.arange(25))
+    out = {k: {'hits': [], 'cutoffs': []} for k in topks}
+    for c in cutoffs:
+        actual = set(np.where(ds.absent_mat[c] == 1)[0].tolist())
+        for k in topks:
+            hits = len(set(order[:k].tolist()) & actual)
+            out[k]['hits'].append(hits)
+            out[k]['cutoffs'].append(int(c))
+    return out
+
+
+def baseline_random_empirical(ds, cutoffs, topks, n_sims=100, seed=42):
+    rng = np.random.default_rng(seed)
+    out = {k: {'hits': [], 'cutoffs': [], 'sims_mean': [], 'sims_std': []} for k in topks}
+    for c in cutoffs:
+        actual = set(np.where(ds.absent_mat[c] == 1)[0].tolist())
+        for k in topks:
+            sim_hits = []
+            for _ in range(n_sims):
+                pick = rng.choice(25, size=k, replace=False)
+                sim_hits.append(len(set(pick.tolist()) & actual))
+            out[k]['hits'].append(float(np.mean(sim_hits)))
+            out[k]['sims_mean'].append(float(np.mean(sim_hits)))
+            out[k]['sims_std'].append(float(np.std(sim_hits)))
+            out[k]['cutoffs'].append(int(c))
+    return out
+
+
+# ============================================================
+# WALK-FORWARD (probs/labels preservados)
+# ============================================================
+def walk_forward_evaluate(ds, fe, feature_names, min_train=500, step=10,
+                          topks=(4, 5), warmup=100, end=None,
+                          model_kwargs=None, verbose=False):
+    model_kwargs = model_kwargs or {}
+    T = ds.n_contests
+    end = end if end is not None else T
+    if end > T:
+        end = T
+    cutoffs = list(range(min_train, end, step))
+    if not cutoffs or cutoffs[-1] != end - 1:
+        cutoffs.append(end - 1)
+
+    warm_cutoffs = list(range(warmup, end))
+    fidx = [fe.FEATURES.index(f) for f in feature_names]
+    t0 = time.time()
+    warm_feats = fe.compute_batch(warm_cutoffs)[:, :, fidx]
+    if verbose:
+        print(f"    features pré-computadas em {time.time()-t0:.1f}s "
+              f"({len(warm_cutoffs)} cutoffs × 25 × {len(fidx)} features)")
+
+    warm_idx = {c: i for i, c in enumerate(warm_cutoffs)}
+    results = {k: {'hits': [], 'cutoffs': [], 'probs': [], 'labels': []} for k in topks}
+
+    for c in cutoffs:
+        if c - warmup < 10:
+            continue
+        i_eval = warm_idx[c]
+        X_train = warm_feats[:i_eval].reshape(-1, len(fidx))
+        y_train = ds.absent_mat[warmup:c].reshape(-1).astype(np.int32)
+
+        if len(y_train) < 50 or y_train.sum() < 5 or (len(y_train) - y_train.sum()) < 5:
+            continue
+
+        model = AbsencePredictor(**model_kwargs)
+        model.fit(X_train, y_train)
+        p = model.predict_proba(warm_feats[i_eval])
+
+        actual = np.where(ds.absent_mat[c] == 1)[0]
+        for k in topks:
+            topk = np.argsort(-p)[:k]
+            hits = len(set(topk.tolist()) & set(actual.tolist()))
+            results[k]['hits'].append(hits)
+            results[k]['cutoffs'].append(int(c))
+            results[k]['probs'].append(p.tolist())
+            results[k]['labels'].append(ds.absent_mat[c].tolist())
+    return results
+
+
+def holdout_evaluate(ds, fe, feature_names, split, topks=(4, 5),
+                     warmup=100, model_kwargs=None):
+    """Treina uma vez em [warmup, split), avalia em [split, T). Sem refit."""
+    model_kwargs = model_kwargs or {}
+    T = ds.n_contests
+    if not (warmup < split < T):
+        raise ValueError("split deve estar em (warmup, T).")
+    all_cutoffs = list(range(warmup, T))
+    fidx = [fe.FEATURES.index(f) for f in feature_names]
+    all_feats = fe.compute_batch(all_cutoffs)[:, :, fidx]
+    warm_idx = {c: i for i, c in enumerate(all_cutoffs)}
+
+    X_train = all_feats[:warm_idx[split]].reshape(-1, len(fidx))
+    y_train = ds.absent_mat[warmup:split].reshape(-1).astype(np.int32)
+    model = AbsencePredictor(**model_kwargs)
+    model.fit(X_train, y_train)
+
+    results = {k: {'hits': [], 'cutoffs': [], 'probs': [], 'labels': []} for k in topks}
+    for c in range(split, T):
+        p = model.predict_proba(all_feats[warm_idx[c]])
+        actual = np.where(ds.absent_mat[c] == 1)[0]
+        for k in topks:
+            topk = np.argsort(-p)[:k]
+            hits = len(set(topk.tolist()) & set(actual.tolist()))
+            results[k]['hits'].append(hits)
+            results[k]['cutoffs'].append(int(c))
+            results[k]['probs'].append(p.tolist())
+            results[k]['labels'].append(ds.absent_mat[c].tolist())
+    return results
+
+
+# ============================================================
+# MÉTRICAS (H7)
+# ============================================================
+def compute_metrics(wf_result, k):
+    hits = np.array(wf_result.get('hits', []))
+    if len(hits) == 0:
+        return {'n': 0}
+    out = {
+        'n': int(len(hits)),
+        'mean': float(hits.mean()),
+        'std': float(hits.std(ddof=1)) if len(hits) > 1 else 0.0,
+        'max': int(hits.max()),
+        'min': int(hits.min()),
+        'hist': dict(Counter(hits.tolist())),
+        'theo_mean': hypergeom_mean(k),
+        'theo_std': hypergeom_std(k),
+        'delta_vs_theo': float(hits.mean() - hypergeom_mean(k)),
+        'p_h_ge_3': float((hits >= 3).mean()),
+        'p_perfect': float((hits == k).mean()),
+    }
+    probs = wf_result.get('probs')
+    labels = wf_result.get('labels')
+    if probs is not None and labels is not None and len(probs) > 0:
+        probs_arr = np.array(probs)
+        labels_arr = np.array(labels)
+        eps = 1e-15
+        out['brier'] = float(np.mean((probs_arr - labels_arr) ** 2))
+        out['logloss'] = float(-np.mean(
+            labels_arr * np.log(probs_arr + eps)
+            + (1 - labels_arr) * np.log(1 - probs_arr + eps)
+        ))
+    return out
+
+
+def paired_difference(a, b):
+    a = np.array(a, dtype=np.float64)
+    b = np.array(b, dtype=np.float64)
+    if len(a) != len(b) or len(a) < 2:
+        return None
+    d = a - b
+    mu = d.mean()
+    se = d.std(ddof=1) / math.sqrt(len(d))
+    t = mu / se if se > 1e-9 else 0.0
+    return {'mean_delta': float(mu), 'se': float(se), 't_nominal': float(t), 'n': len(d)}
+
+
+# ============================================================
+# RELATÓRIOS
+# ============================================================
+def format_experiment_report(exp_key, cfg, wf_model, wf_freq10, wf_freq20,
+                             wf_hist, wf_rand, topks, holdout=None):
+    lines = []
+    lines.append("═" * 84)
+    lines.append(f"  EXPERIMENTO {exp_key} — {cfg['name']}")
+    lines.append(f"  Features: {', '.join(cfg['features'])}")
+    lines.append("═" * 84)
+    header = (f"  {'k':>2} | {'N':>4} | {'Modelo':>10} | {'Freq10':>8} | "
+              f"{'Freq20':>8} | {'Hist':>8} | {'Rand':>8} | {'Δvs10':>11}")
+    lines.append(header)
+    lines.append("  " + "─" * 82)
+
+    for k in topks:
+        m = compute_metrics(wf_model[k], k)
+        f10 = compute_metrics(wf_freq10[k], k)
+        f20 = compute_metrics(wf_freq20[k], k)
+        h = compute_metrics(wf_hist[k], k)
+        r = compute_metrics(wf_rand[k], k)
+        if m['n'] == 0:
+            lines.append(f"  {k:>2} | (sem dados)")
+            continue
+        pair = paired_difference(wf_model[k]['hits'], wf_freq10[k]['hits'])
+        d = f"{pair['mean_delta']:+.3f}±{pair['se']:.3f}" if pair else "n/a"
+        lines.append(f"  {k:>2} | {m['n']:>4} | {m['mean']:>10.3f} | "
+                     f"{f10['mean']:>8.3f} | {f20['mean']:>8.3f} | "
+                     f"{h['mean']:>8.3f} | {r['mean']:>8.3f} | {d:>11}")
+        if 'brier' in m:
+            lines.append(f"        Brier={m['brier']:.4f} LogLoss={m['logloss']:.4f} "
+                         f"P(H>=3)={m['p_h_ge_3']:.3f} P(H=={k})={m['p_perfect']:.3f} "
+                         f"teórico_mean={m['theo_mean']:.3f}")
+
+    for k in topks:
+        m = compute_metrics(wf_model[k], k)
+        if m['n'] == 0:
+            continue
+        lines.append(f"\n  Distribuição (k={k}, N={m['n']}):")
+        for h in range(0, k + 1):
+            obs = m['hist'].get(h, 0)
+            obs_pct = 100.0 * obs / m['n']
+            theo_n = m['n'] * hypergeom_pmf(k, h)
+            theo_pct = 100.0 * hypergeom_pmf(k, h)
+            lines.append(f"    h={h}: {obs:4d} ({obs_pct:5.1f}%)  "
+                         f"teórico: {theo_n:6.1f} ({theo_pct:5.1f}%)")
+
+    if holdout:
+        lines.append("\n  Holdout congelado (modelo fixo, features atualizadas):")
+        for k in topks:
+            m = compute_metrics(holdout[k], k)
+            if m['n'] == 0:
+                continue
+            lines.append(f"    k={k}: média={m['mean']:.3f} (teo {m['theo_mean']:.3f}, "
+                         f"Δ={m['delta_vs_theo']:+.3f}, N={m['n']})")
+    return "\n".join(lines)
+
+
+def format_summary_table(all_results, topks):
+    lines = ["═" * 92,
+             "  RESUMO COMPARATIVO — TODOS OS EXPERIMENTOS",
+             "═" * 92]
+    header = f"  {'Exp':<5} | {'Nome':<24} |"
+    for k in topks:
+        header += f" k={k} média | Δteoria | Δfreq10 |"
+    lines.append(header)
+    lines.append("  " + "─" * 88)
+
+    ranked = []
+    for key in sorted(all_results.keys()):
+        r = all_results[key]
+        row = f"  {key:<5} | {r['name']:<24} |"
+        score = 0.0
+        for k in topks:
+            m = compute_metrics(r['walk_forward'][k], k)
+            f10 = compute_metrics(r['walk_forward_freq10'][k], k)
+            if m['n'] == 0:
+                row += "     (n/a)   |   (n/a) |    (n/a) |"
+                continue
+            pair = paired_difference(r['walk_forward'][k]['hits'],
+                                     r['walk_forward_freq10'][k]['hits'])
+            d10 = pair['mean_delta'] if pair else 0.0
+            row += (f" {m['mean']:>10.3f} | {m['delta_vs_theo']:>+7.3f} | "
+                    f"{d10:>+7.3f} |")
+            score += m['delta_vs_theo']
+        lines.append(row)
+        ranked.append((key, r['name'], score))
+
+    ranked.sort(key=lambda x: -x[2])
+    lines.append("\n  Ranking por Δ agregado vs hipergeométrico:")
+    for i, (key, name, sc) in enumerate(ranked, 1):
+        lines.append(f"    {i}. {key} ({name}): Δ = {sc:+.4f}")
+    lines.append("\n  Cutoffs sucessivos compartilham história → não são "
+                 "independentes.")
+    lines.append("  Diferenças < 0.05 hits/rodada devem ser lidas como ruído.")
+    return "\n".join(lines)
+
+
+# ============================================================
+# RUNNER
+# ============================================================
+def run_experiments(ds, min_train=500, step=10, topks=(4, 5), warmup=100,
+                    end=None, holdout_split=None, verbose=True,
+                    skip_leak_check=False):
+    if not skip_leak_check:
+        print(f"\n  [H2] Teste de vazamento temporal antes da bateria...")
+        if not run_leak_tests(ds):
+            raise RuntimeError("Vazamento detectado. Abortando.")
+
+    print(f"  [Preditor] {'sklearn LogisticRegression' if HAS_SKLEARN else 'numpy GD (fallback)'}")
+    print(f"  [Pré-computando feature engine...]")
+    t0 = time.time()
+    fe = AbsenceFeatureEngine(ds)
+    print(f"  [Feature engine pronta em {time.time()-t0:.1f}s]")
+
+    all_results = {}
+    for key in sorted(EXPERIMENTS.keys()):
+        cfg = EXPERIMENTS[key]
+        print(f"\n  ▶ {key}: {cfg['name']} ({len(cfg['features'])} features)")
         t0 = time.time()
-        ag = analyzers.get(k)
-        if ag is None:
-            ag = ScalableAbsentGroupAnalyzer(ds, k)
-            analyzers[k] = ag
-        rk = ag.rankings(cycle_missing_mask=cyc_mask, top_n=max(top_n, 5))
-        details[k] = rk
-        dt = time.time() - t0
-        if not rk['by_operacional']:
-            print(f"k={k:2d} | {rk['universe']:11,d} |      0 | "
-                  f"{100*rk['p_theo']:7.4f}% | {rk['e_t']:9.2f} | (sem grupos) [{dt:.2f}s]")
-            continue
-        top1 = rk['by_operacional'][0]
-        print(f"k={k:2d} | {rk['universe']:11,d} | {rk['observed_unique']:6,d} | "
-              f"{100*rk['p_theo']:7.4f}% | {rk['e_t']:9.2f} | "
-              f"{_fmt_combo(top1['combo'])} (lh={top1['lift_hist']:.2f}, "
-              f"lr={top1['lift_rec']:.2f}, atr={top1['delay']}) [{dt:.2f}s]")
+        wf = walk_forward_evaluate(ds, fe, cfg['features'],
+                                   min_train=min_train, step=step,
+                                   topks=topks, warmup=warmup, end=end,
+                                   verbose=verbose)
+        ref_cutoffs = wf[topks[0]]['cutoffs']
+        wf_f10 = baseline_recent_freq(ds, ref_cutoffs, topks, window=10)
+        wf_f20 = baseline_recent_freq(ds, ref_cutoffs, topks, window=20)
+        wf_hist = baseline_historical_freq(ds, ref_cutoffs, topks)
+        wf_rand = baseline_random_empirical(ds, ref_cutoffs, topks, n_sims=100)
 
-    for k in detail_k:
-        rk = details.get(k)
-        if not rk or not rk['by_operacional']:
-            continue
-        print(f"\n  Detalhamento k={k}:")
-        print(f"    {'Grupo':<20} {'N':>4} {'LH':>5} {'LR':>5} {'LE':>5} {'ATR':>5} {'CIC':>5} {'SCORE':>6}")
-        for g in rk['by_operacional'][:5]:
-            print(f"    {_fmt_combo(g['combo']):<20} {g['count']:4d} "
-                  f"{g['lift_hist']:5.2f} {g['lift_rec']:5.2f} {g['lift_exp']:5.2f} "
-                  f"{g['delay_norm']:5.2f} {g['cyc_norm']:5.2f} {g['op_score']:6.3f}")
+        holdout = None
+        if holdout_split is not None:
+            try:
+                holdout = holdout_evaluate(ds, fe, cfg['features'],
+                                           split=holdout_split,
+                                           topks=topks, warmup=warmup)
+            except ValueError as e:
+                print(f"    [holdout skip] {e}")
 
-    if 3 in details and details[3]['by_operacional']:
-        seed_t = details[3]['by_operacional'][0]['combo']
-        comp_ag = SeedCompositionAnalyzer(ds)
-        comp = comp_ag.compose(seed_t, top_n=6, min_support=3)
-        ag3 = analyzers.get(3)
-        if ag3 is not None:
-            ag3_cnt = ag3.counts.get(tuple_to_mask(seed_t), 0)
-            status = "✔" if ag3_cnt == comp['matched_draws'] else "✘"
-            consistency = f"ag={ag3_cnt}, comp={comp['matched_draws']} [{status}]"
-        else:
-            consistency = ""
-        print(f"\n  Composição terno-semente {_fmt_combo(comp['seed'])} "
-              f"({comp['matched_draws']} concursos, {comp['pct_draws']:.2f}%) {consistency}")
-        if comp['matched_draws'] > 0 and comp['top_complement_nums']:
-            for s in comp['top_complement_nums'][:6]:
-                print(f"    {s['dezena']:02d}  p_cond={100*s['p_cond']:5.1f}%  "
-                      f"p_global={100*s['p_global']:5.1f}%  lift={s['lift_smoothed']:.2f}  (N={s['count']})")
+        all_results[key] = {
+            'name': cfg['name'], 'features': cfg['features'],
+            'walk_forward': wf,
+            'walk_forward_freq10': wf_f10,
+            'walk_forward_freq20': wf_f20,
+            'walk_forward_hist': wf_hist,
+            'walk_forward_rand': wf_rand,
+            'holdout': holdout,
+            'runtime_s': time.time() - t0,
+        }
+        if verbose:
+            print(format_experiment_report(key, cfg, wf, wf_f10, wf_f20,
+                                           wf_hist, wf_rand, topks, holdout))
 
-    return details, analyzers
+    print("\n" + format_summary_table(all_results, topks))
+    return all_results
 
 
-def print_transitions(tr_res):
-    print("\n[3. TRANSIÇÕES]")
-    print(f"  Interseção média: {tr_res['inter_mean']:.3f} ± {tr_res['inter_std']:.3f} (teórico=4)")
-    print(f"  Jaccard: {tr_res['jaccard_mean']:.4f} | Hamming: {tr_res['hamming_mean']:.3f}")
-    print("  Pares mais repetidos: ",
-          ", ".join(f"{a:02d}-{b:02d}({c}x)" for (a, b), c in tr_res['top_repeated_pairs'][:5]))
+def _clean(o):
+    if isinstance(o, dict):
+        return {str(k): _clean(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_clean(v) for v in o]
+    if isinstance(o, np.integer):
+        return int(o)
+    if isinstance(o, np.floating):
+        return float(o)
+    if isinstance(o, np.bool_):
+        return bool(o)
+    return o
 
 
-def print_integrated(cons, cand_top, cand_div, pool_comp=None):
-    print("\n[4. INTEGRADO — MÓDULO 04]")
-    print(f"  Pesos: individual={cons['individual_weight']:.2f}, "
-          f"combinatório={cons['combinatorial_weight']:.2f} "
-          f"(standardize_comb={cons['standardize_comb']}, "
-          f"top_n_per_level={cons['top_n_per_level']})")
-    print("\n  Top 10 dezenas por score integrado:")
-    print("  Pos | Dez | Score   | z_ind  | Comb   | Melhor k2 / k3")
-    print("-" * 88)
-    for pos, r in enumerate(cons['top_10'], 1):
-        k2 = r['best_by_level'][2]['group']
-        k3 = r['best_by_level'][3]['group']
-        print(f"  {pos:2d}º | {r['dezena']:02d}  | {r['integrated_score']:+6.3f} | "
-              f"{r['z_individual']:+6.2f} | {r['comb_component']:+6.3f} | "
-              f"{_fmt_combo(k2) if k2 else '-':<14} {_fmt_combo(k3) if k3 else '-'}")
-
-    def _show(title, res):
-        ds_ = res['div_stats']
-        print(f"\n  {title}")
-        print(f"    Pool={len(res['pool'])} | Combinações={res['total_generated']}"
-              + (f" | solicitados={ds_['requested']} selecionados={ds_['selected']} "
-                 f"rejeitados={ds_['rejected_overlap']} exaurido={ds_['exhausted']} "
-                 f"max_overlap={ds_['max_overlap']}" if ds_ else ""))
-        for i, c in enumerate(res['candidates'][:5], 1):
-            ov = f"  overlap_prev={c['overlap_with_prev']}" if c['overlap_with_prev'] else ""
-            print(f"    #{i}: {_fmt_combo(c['combo'])}  score_sum={c['score_sum']:+.3f}{ov}")
-
-    _show("Candidatos top-score:", cand_top)
-    _show("Candidatos diversificados:", cand_div)
-
-    if pool_comp:
-        print("\n[5. COMPARAÇÃO DE POOLS]")
-        print(f"  {'Pool':>4} | {'N comb':>8} | {'Score max':>10} | {'Média top5':>11} | Melhor combo")
-        print("-" * 90)
-        for r in pool_comp['results']:
-            print(f"  {r['pool_size']:>4} | {r['n_combinations']:>8,} | "
-                  f"{r['best_score']:+10.3f} | {r['top_mean']:+11.3f} | "
-                  f"{_fmt_combo(r['best_combo']) if r['best_combo'] else '-'}")
-
-
-def print_validation_report(ds, integrity_ok, consistency_ok,
-                            sensitivity_res, std_comparison,
-                            div_comparison, walk_forward_res):
-    print("\n" + "=" * 96)
-    print("  RELATÓRIO DE VALIDAÇÃO EMPÍRICA")
-    print("=" * 96)
-    print(f"  Integridade máscaras↔listas:      {'✔ OK' if integrity_ok else '✘ FALHOU'}")
-    print(f"  Consistência grupos↔composição:   {'✔ OK' if consistency_ok else '✘ FALHOU'}")
-
-    # F7: sensibilidade
-    print("\n[F7. SENSIBILIDADE AO CORTE top_n_per_level]")
-    base = sensitivity_res['baseline']
-    print(f"  Baseline: {base} | {'n':>4} | {'overlap top10':>14} | {'overlap top20':>14}")
-    for n, r in sorted(sensitivity_res['results'].items()):
-        flag = " (base)" if r['is_baseline'] else ""
-        print(f"  {'':>12} | {n:>4} | {r['overlap_10_vs_base']:>14d} | "
-              f"{r['overlap_20_vs_base']:>14d}{flag}")
-
-    # F6: padronização
-    print("\n[F6. COMPARAÇÃO COM/SEM PADRONIZAÇÃO COMBINATÓRIA]")
-    print(f"  top10 sem padronização: {sensitivity_res['baseline']} base")
-    print(f"  top10 raw: {std_comparison['top10_raw']}")
-    print(f"  top10 std: {std_comparison['top10_std']}")
-    print(f"  Overlap: {std_comparison['overlap_count']}/10 "
-          f"({std_comparison['overlap_pct']:.0f}%)")
-
-    # F5: diversificação
-    print("\n[F5. DIVERSIFICAÇÃO — EFEITO DO max_overlap]")
-    print(f"  Pool={div_comparison['n_pool']}")
-    for r in div_comparison['results']:
-        s = r['stats']
-        print(f"  max_overlap={r['max_overlap']}: selecionados={s['selected']}/{s['requested']} "
-              f"rejeitados={s['rejected_overlap']} exaurido={s['exhausted']}")
-
-    # F8: walk-forward
-    print("\n[F8. WALK-FORWARD BACKTEST]")
-    print(f"  {walk_forward_res['n_rounds']} rodadas | "
-          f"min_train={walk_forward_res['min_train']}, step={walk_forward_res['step']}")
-    print(f"  Teórico ausência: {walk_forward_res['theoretical_abs']:.3f}")
-    print(f"  Modelo abs.:      {walk_forward_res['abs_model_mean']:.3f} "
-          f"± {walk_forward_res['abs_model_std']:.3f}")
-    print(f"  Modelo drawn:     {walk_forward_res['draw_model_mean']:.3f}")
-    print(f"  Frequentista:     {walk_forward_res['abs_freq_mean']:.3f}")
-    print(f"  Aleatório:        {walk_forward_res['abs_random_mean']:.3f}")
-    print("  Lembrete: ausências são independentes; diferenças < 0,1 são ruído.")
-    print("=" * 96)
-
-
-# ============================================================
-# EXPORTAÇÃO
-# ============================================================
-def _clean(obj):
-    if isinstance(obj, dict):
-        return {str(k): _clean(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_clean(v) for v in obj]
-    if isinstance(obj, np.integer):
-        return int(obj)
-    if isinstance(obj, np.floating):
-        return float(obj)
-    if isinstance(obj, np.bool_):
-        return bool(obj)
-    return obj
-
-
-def export_full(ds, payload_data, out_dir="absence_results"):
+def export_results(ds, all_results, topks, out_dir="absence_results"):
     os.makedirs(out_dir, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = os.path.join(out_dir, f"absence_v108_e1r_{ds.last_concurso}_{ts}.json")
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(_clean(payload_data), f, ensure_ascii=False, indent=2)
-    print(f"\nExportado JSON: {path} ({os.path.getsize(path)//1024} KB)")
-    return path
-
-
-def build_export_payload(ds, prof, tr, details, compositions, cons,
-                         cand_top, cand_div, pool_comp,
-                         validation_block):
-    return {
+    path = os.path.join(out_dir, f"v109_1_{ds.last_concurso}_{ts}.json")
+    payload = {
         'version': VERSION,
         'metadata': {
             'csv_path': ds.csv_path, 'n_contests': ds.n_contests,
             'last_concurso': ds.last_concurso, 'last_data': ds.last_data,
             'export_timestamp': datetime.now().isoformat(),
-            'recency_lambda': ScalableAbsentGroupAnalyzer.RECENCY_LAMBDA,
-            'min_expected': MIN_EXPECTED, 'lift_cap': LIFT_CAP,
+            'has_sklearn': HAS_SKLEARN,
         },
-        'individual': {
-            'ordered_25': prof['ordered_25'],
-            'top10_ausencia': prof['top10_ausencia'],
-            'top10_ocorrencia': prof['top10_ocorrencia'],
-            'cycle_missing_nums': prof['cycle_missing_nums'],
-            'weights': prof.get('weights'),
+        'config': {
+            'topks': list(topks),
+            'experiments': EXPERIMENTS,
+            'hypergeom_ref': {str(k): hypergeom_mean(k) for k in topks},
         },
-        'groups': {f'k{k}': rk for k, rk in details.items()},
-        'compositions': compositions,
-        'transitions': tr,
-        'integrated': {
-            'consolidated': cons,
-            'candidates_top_score': cand_top,
-            'candidates_diversified': cand_div,
-            'pool_comparison': pool_comp,
-        },
-        'validation': validation_block,
+        'results': all_results,
     }
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(_clean(payload), f, ensure_ascii=False, indent=2)
+    print(f"\nExportado: {path} ({os.path.getsize(path)//1024} KB)")
+    return path
 
 
 # ============================================================
-# PIPELINE
+# MENU & MAIN
 # ============================================================
-def run_full_pipeline(ds, cache_analyzers=None, verbose=True,
-                      run_validation=False, walk_forward_cfg=None):
-    cache_analyzers = cache_analyzers or {}
-    prof = AdvancedIndividualProfiler(ds).analyze()
-    tr = SetTransitionAnalyzer(ds).analyze()
-    if verbose:
-        print_individual_profile(prof)
-    details, cache_analyzers = print_group_dashboard(
-        ds, prof['cycle_missing_nums'], cache=cache_analyzers
-    )
-    if verbose:
-        print_transitions(tr)
-
-    ii = IntegratedAbsenceIntelligence(
-        ds, individual_profile=prof, k_analyzers=cache_analyzers
-    )
-    cons = ii.consolidate(standardize_comb=False)
-    cand_top = ii.candidate_structures(n_top=12, n_candidates=10, diverse=False)
-    cand_div = ii.candidate_structures(n_top=12, n_candidates=10,
-                                       diverse=True, max_overlap=6)
-    pool_comp = ii.compare_pools()
-
-    if verbose:
-        print_integrated(cons, cand_top, cand_div, pool_comp)
-
-    compositions = {}
-    comp_ag = SeedCompositionAnalyzer(ds)
-    for k in (3, 4, 5):
-        if details.get(k) and details[k]['by_operacional']:
-            try:
-                compositions[f'k{k}'] = comp_ag.compose(
-                    details[k]['by_operacional'][0]['combo'],
-                    top_n=10, min_support=2
-                )
-            except ValueError:
-                pass
-
-    validation_block = {}
-    if run_validation:
-        print("\n[EXECUTANDO VALIDAÇÃO EMPÍRICA COMPLETA]")
-        integrity_ok = test_integrity(ds)
-        consistency_ok = assert_consistency(ds)
-        sensitivity_res = ii.sensitivity_top_n((50, 100, 250, 500))
-        std_cmp = ii.compare_standardization()
-        div_cmp = ii.diversification_comparison()
-        wf_cfg = walk_forward_cfg or {}
-        wf_res = walk_forward_backtest(ds, **wf_cfg)
-        print_validation_report(ds, integrity_ok, consistency_ok,
-                                sensitivity_res, std_cmp, div_cmp, wf_res)
-        validation_block = {
-            'integrity_ok': integrity_ok,
-            'consistency_ok': consistency_ok,
-            'sensitivity': sensitivity_res,
-            'standardization_comparison': std_cmp,
-            'diversification_comparison': div_cmp,
-            'walk_forward': wf_res,
-        }
-
-    return {
-        'profile': prof, 'transitions': tr, 'details': details,
-        'analyzers': cache_analyzers, 'integrated': cons,
-        'cand_top': cand_top, 'cand_div': cand_div,
-        'pool_comp': pool_comp, 'compositions': compositions,
-        'validation': validation_block,
-    }
+def print_header(ds):
+    print("=" * 88)
+    print(f"  LOTOFÁCIL — ABSENCE INTELLIGENCE v{VERSION}")
+    print(f"  Concursos: {ds.n_contests} | Último: {ds.last_concurso} ({ds.last_data})")
+    print(f"  Preditor: {'sklearn' if HAS_SKLEARN else 'numpy GD'}")
+    print("=" * 88)
 
 
-# ============================================================
-# MENU
-# ============================================================
-def run_menu(ds, cache_analyzers=None):
-    cache_analyzers = cache_analyzers or {}
-    last_pipeline = None
-
+def run_menu(ds):
     while True:
         print_header(ds)
-        print("[1] Painel Completo")
-        print("[2] Perfil Individual")
-        print("[3] Grupos Ausentes k=2..10")
-        print("[4] Composição de Semente")
-        print("[5] Transições")
-        print("[6] Integrado + Diversificação")
-        print("[7] Exportar JSON")
-        print("[V] Validação empírica completa (integridade + consistência + sensibilidade + backtest)")
+        print("[1] Validar (leak test + integridade)")
+        print("[2] Rodar E1..E10 walk-forward (step=10)")
+        print("[3] Rodar E1..E10 walk-forward (step=1, lento)")
+        print("[4] Rodar com holdout congelado")
+        print("[5] Rodar experimento único")
         print("[0] Sair")
-        ch = input("Escolha: ").strip().upper()
-
+        ch = input("Escolha: ").strip()
         if ch == '0':
             break
         elif ch == '1':
-            last_pipeline = run_full_pipeline(ds, cache_analyzers, verbose=True)
-            cache_analyzers = last_pipeline['analyzers']
+            run_leak_tests(ds)
         elif ch == '2':
-            print_individual_profile(AdvancedIndividualProfiler(ds).analyze())
+            res = run_experiments(ds, step=10)
+            export_results(ds, res, (4, 5))
         elif ch == '3':
-            k_in = input("Qual k [2..10 ou T=Todos] [T]: ").strip().upper() or 'T'
-            try:
-                k_list = tuple(range(2, 11)) if k_in == 'T' else (int(k_in),)
-                if any(k < 2 or k > 10 for k in k_list):
-                    raise ValueError
-            except ValueError:
-                print("[ERRO] k deve ser inteiro entre 2 e 10.")
-                input("\nENTER...")
-                continue
-            prof = AdvancedIndividualProfiler(ds).analyze()
-            _, cache_analyzers = print_group_dashboard(
-                ds, prof['cycle_missing_nums'], k_list=k_list, cache=cache_analyzers
-            )
+            res = run_experiments(ds, step=1)
+            export_results(ds, res, (4, 5))
         elif ch == '4':
-            raw = input("Dezenas da semente: ").strip()
-            nums = [int(x) for x in raw.replace(',', ' ').replace('-', ' ').split()
-                    if x.strip().isdigit()]
-            try:
-                comp = SeedCompositionAnalyzer(ds).compose(nums, top_n=10, min_support=2)
-            except ValueError as e:
-                print(f"[ERRO] {e}")
-                input("\nENTER...")
-                continue
-            print(f"\nSemente: {_fmt_combo(comp['seed'])} "
-                  f"({comp['matched_draws']} concursos, {comp['pct_draws']:.2f}%)")
-            if comp['matched_draws'] > 0:
-                for s in comp['top_complement_nums']:
-                    print(f"  {s['dezena']:02d}  p_cond={100*s['p_cond']:5.1f}%  "
-                          f"p_global={100*s['p_global']:5.1f}%  lift={s['lift_smoothed']:.2f}")
+            split_in = input(f"Split holdout (padrão {int(ds.n_contests*0.85)}): ").strip()
+            split = int(split_in) if split_in.isdigit() else int(ds.n_contests * 0.85)
+            res = run_experiments(ds, step=10, holdout_split=split)
+            export_results(ds, res, (4, 5))
         elif ch == '5':
-            print_transitions(SetTransitionAnalyzer(ds).analyze())
-        elif ch == '6':
-            prof = AdvancedIndividualProfiler(ds).analyze()
-            ii = IntegratedAbsenceIntelligence(
-                ds, individual_profile=prof, k_analyzers=cache_analyzers
-            )
-            cons = ii.consolidate()
-            n_top = input("Pool [12]: ").strip()
-            n_top = int(n_top) if n_top.isdigit() and int(n_top) >= 10 else 12
-            cand_top = ii.candidate_structures(n_top=n_top, n_candidates=10, diverse=False)
-            cand_div = ii.candidate_structures(n_top=n_top, n_candidates=10,
-                                               diverse=True, max_overlap=6)
-            pool_comp = ii.compare_pools()
-            print_integrated(cons, cand_top, cand_div, pool_comp)
-        elif ch == '7':
-            if last_pipeline is None:
-                last_pipeline = run_full_pipeline(ds, cache_analyzers, verbose=False,
-                                                  run_validation=False)
-                cache_analyzers = last_pipeline['analyzers']
-            p = last_pipeline
-            payload = build_export_payload(
-                ds, p['profile'], p['transitions'], p['details'],
-                p['compositions'], p['integrated'], p['cand_top'],
-                p['cand_div'], p['pool_comp'], p['validation']
-            )
-            export_full(ds, payload)
-        elif ch == 'V':
-            test_integrity(ds)
-            assert_consistency(ds)
-            prof = AdvancedIndividualProfiler(ds).analyze()
-            ii = IntegratedAbsenceIntelligence(
-                ds, individual_profile=prof, k_analyzers=cache_analyzers
-            )
-            sens = ii.sensitivity_top_n((50, 100, 250, 500))
-            std_cmp = ii.compare_standardization()
-            div_cmp = ii.diversification_comparison()
-            wf = walk_forward_backtest(ds)
-            print_validation_report(ds, True, True, sens, std_cmp, div_cmp, wf)
-        input("\nPressione ENTER para continuar...")
+            print("Disponíveis:", ", ".join(sorted(EXPERIMENTS)))
+            key = input("Experimento (ex: E7): ").strip().upper()
+            if key not in EXPERIMENTS:
+                print("[ERRO] desconhecido.")
+                continue
+            cfg = EXPERIMENTS[key]
+            fe = AbsenceFeatureEngine(ds)
+            wf = walk_forward_evaluate(ds, fe, cfg['features'], step=10)
+            ref = wf[4]['cutoffs']
+            wf_f10 = baseline_recent_freq(ds, ref, (4, 5), 10)
+            wf_f20 = baseline_recent_freq(ds, ref, (4, 5), 20)
+            wf_hist = baseline_historical_freq(ds, ref, (4, 5))
+            wf_rand = baseline_random_empirical(ds, ref, (4, 5), n_sims=100)
+            print(format_experiment_report(key, cfg, wf, wf_f10, wf_f20,
+                                           wf_hist, wf_rand, (4, 5)))
+        input("\nPressione ENTER...")
 
 
-# ============================================================
-# MAIN
-# ============================================================
+def _validate_cli_params(args, ds):
+    if args.step <= 0:
+        raise ValueError("--step deve ser positivo.")
+    if args.warmup < 10:
+        raise ValueError("--warmup deve ser >= 10.")
+    if args.min_train <= args.warmup:
+        raise ValueError("--min-train deve ser > --warmup.")
+    if args.min_train >= ds.n_contests:
+        raise ValueError(f"--min-train ({args.min_train}) >= T ({ds.n_contests}).")
+    if args.holdout_split is not None:
+        if not (args.warmup < args.holdout_split < ds.n_contests):
+            raise ValueError("--holdout-split em (warmup, T).")
+
+
 def main():
-    csv_arg = None
-    auto_mode = False
-    validate_mode = False
-    wf_min_train = 500
-    wf_step = 100
+    parser = argparse.ArgumentParser(description=f"Absence Intelligence {VERSION}")
+    parser.add_argument('csv', nargs='?')
+    parser.add_argument('--experiment', action='store_true')
+    parser.add_argument('--validate-leakage', action='store_true')
+    parser.add_argument('--step', type=int, default=10)
+    parser.add_argument('--min-train', type=int, default=500)
+    parser.add_argument('--warmup', type=int, default=100)
+    parser.add_argument('--topk', type=str, default='4,5')
+    parser.add_argument('--holdout-split', type=int, default=None)
+    parser.add_argument('--split-70-15-15', action='store_true',
+                        help="Usar dev/val/test 70/15/15 (walk-forward em dev+val)")
+    parser.add_argument('--single', type=str, default=None)
+    parser.add_argument('--export', action='store_true')
+    args = parser.parse_args()
 
-    for arg in sys.argv[1:]:
-        if arg == '--auto':
-            auto_mode = True
-        elif arg == '--validate':
-            validate_mode = True
-        elif arg.startswith('--wf-min-train='):
-            wf_min_train = int(arg.split('=', 1)[1])
-        elif arg.startswith('--wf-step='):
-            wf_step = int(arg.split('=', 1)[1])
-        elif not arg.startswith('--') and os.path.isfile(arg):
-            csv_arg = arg
+    topks = tuple(int(x) for x in args.topk.split(',') if x.strip().isdigit())
+    if not topks:
+        topks = (4, 5)
 
-    ds, rejected = load_dataset(csv_arg)
-    print(f"Carregados {ds.n_contests} concursos (linhas ignoradas: {rejected}).")
+    ds, rej = load_dataset(args.csv)
+    print(f"Carregados {ds.n_contests} concursos (ignorados: {rej}).")
     validate_dataset(ds)
+    _validate_cli_params(args, ds)
 
-    if validate_mode and not auto_mode:
-        test_integrity(ds)
-        assert_consistency(ds)
-        walk_forward_backtest(ds, min_train=wf_min_train, step=wf_step)
+    if args.validate_leakage and not args.experiment and not args.single:
+        run_leak_tests(ds)
         return
 
-    if auto_mode:
+    if args.single:
+        key = args.single.upper()
+        if key not in EXPERIMENTS:
+            print(f"[ERRO] '{key}' desconhecido. Disponíveis: {sorted(EXPERIMENTS)}")
+            return
         print_header(ds)
-        pipeline = run_full_pipeline(
-            ds, cache_analyzers={}, verbose=True, run_validation=validate_mode,
-            walk_forward_cfg={'min_train': wf_min_train, 'step': wf_step},
-        )
-        payload = build_export_payload(
-            ds, pipeline['profile'], pipeline['transitions'], pipeline['details'],
-            pipeline['compositions'], pipeline['integrated'],
-            pipeline['cand_top'], pipeline['cand_div'], pipeline['pool_comp'],
-            pipeline['validation']
-        )
-        export_full(ds, payload)
+        run_leak_tests(ds)
+        cfg = EXPERIMENTS[key]
+        fe = AbsenceFeatureEngine(ds)
+        wf = walk_forward_evaluate(ds, fe, cfg['features'],
+                                   min_train=args.min_train, step=args.step,
+                                   topks=topks, warmup=args.warmup)
+        ref = wf[topks[0]]['cutoffs']
+        wf_f10 = baseline_recent_freq(ds, ref, topks, 10)
+        wf_f20 = baseline_recent_freq(ds, ref, topks, 20)
+        wf_hist = baseline_historical_freq(ds, ref, topks)
+        wf_rand = baseline_random_empirical(ds, ref, topks, n_sims=100)
+        print(format_experiment_report(key, cfg, wf, wf_f10, wf_f20, wf_hist, wf_rand, topks))
+        if args.export:
+            export_results(ds, {key: {
+                'name': cfg['name'], 'features': cfg['features'],
+                'walk_forward': wf, 'walk_forward_freq10': wf_f10,
+                'walk_forward_freq20': wf_f20, 'walk_forward_hist': wf_hist,
+                'walk_forward_rand': wf_rand, 'holdout': None, 'runtime_s': 0.0,
+            }}, topks)
+    elif args.experiment:
+        print_header(ds)
+        end = None
+        holdout_split = args.holdout_split
+        if args.split_70_15_15:
+            T = ds.n_contests
+            dev_end = int(T * 0.70)
+            val_end = int(T * 0.85)
+            end = val_end
+            holdout_split = val_end
+            print(f"  [70/15/15] dev≈[0,{dev_end}) val≈[{dev_end},{val_end}) "
+                  f"test≈[{val_end},{T})")
+            print(f"  [70/15/15] walk-forward limitado a [min_train, {val_end}); "
+                  f"holdout={val_end}")
+        res = run_experiments(ds, min_train=args.min_train, step=args.step,
+                              topks=topks, warmup=args.warmup, end=end,
+                              holdout_split=holdout_split)
+        if args.export:
+            export_results(ds, res, topks)
     else:
         run_menu(ds)
 
