@@ -2,27 +2,22 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.3.0
+LOTOFÁCIL — LABORATÓRIO ESTATÍSTICO E DE BACKTEST  v3.4.0
 
-EVOLUÇÃO v3.2.0 → v3.3.0:
-  ✅ Menu reorganizado: opções 7 (Relatório completo) e 8 (Exportar CSVs)
-     removidas. No lugar, opção 7 = Análise personalizada de dezenas.
-  ✅ NOVO CustomNumberSetAnalyzer: conta quantas dezenas de um conjunto
-     escolhido aparecem em cada concurso (0, 1, 2, ..., k).
-     Colunas: frequência, %, % acumulado, último, atraso, média (1 em X),
-     maior atraso, Teórico (hipergeométrico), esperado, obs/exp.
-  ✅ NOVO run_custom_number_analysis: input interativo, validação e
-     print da tabela.
-  ✅ Demais funções (relatório completo, exports TXT/HTML/CSV) mantidas
-     no arquivo como API (podem ser chamadas externamente) mas fora do
-     menu principal.
-
-EVOLUÇÃO v3.1.0 → v3.2.0:
-  ✅ A. min_count=3 nos rankings (raros < 3 ocorrências omitidos)
-  ✅ B. μ(gap) SEMPRE só sobre gaps CONCLUÍDOS (atraso atual é censurado)
-  ✅ C. P_teo para padrões ORDENADOS via permutações distintas
-  ✅ D. Labels honestos: "MAIOR ATRASO ATUAL" (⚠️ NÃO preditivo)
-  ✅ E. Joint: min_count=3 + P_teo_joint via DP + obs/exp + percentil
+EVOLUÇÃO v3.3.0 → v3.4.0:
+  ✅ NOVO AbsentGroupAnalyzer + opção [12] no menu:
+     Analisa grupos totalmente ausentes (ternos k=3, quadras k=4, quinas k=5,
+     senas k=6) via indexação combinatória vetorizada em NumPy.
+     Reporta explicitamente as faixas de amostra (N=0, N=1, N=2, N>=3, N>=5)
+     sem descartar combinações silenciosamente, e oferece z_theo / delay_ratio
+     para evitar explosão do Z-score amostral em N pequeno (ex: k=6).
+  ✅ SIMULATED_PRIZE_TABLE atualizado para valores fixos atuais CAIXA:
+     11=7.0, 12=14.0, 13=35.0 (14/15 permanecem apenas referência simulada).
+  ✅ load_historical_prizes: suporta moeda BRL ('R$ 1.850,25') e delimitador ',' ou ';'.
+  ✅ Proteção contra None em export_full_report_txt (z_score/mean_gap/emp_pct)
+     e FixedNumberAnalyzer.print_report (ratio is None).
+  ✅ CycleAnalyzer.print_report / export_full_report_txt: μ formatado com :.2f.
+  ✅ GeneratorAdapter._try_import(): inclui lotofacil_lab_v50_1_4 e variantes v50.
 
 AVISO MATEMÁTICO:
   Atraso NÃO é previsão. P(k-comb) e P(posição) são referências
@@ -30,6 +25,7 @@ AVISO MATEMÁTICO:
 """
 
 import os
+import re
 import sys
 import csv
 import time
@@ -51,7 +47,7 @@ warnings.filterwarnings('ignore', category=RuntimeWarning, module='numpy')
 # ============================================================
 # CONSTANTES
 # ============================================================
-VERSION = "3.3.0"
+VERSION = "3.4.0"
 
 PRIMES = {2, 3, 5, 7, 11, 13, 17, 19, 23}
 MOLDURA = {1, 2, 3, 4, 5, 6, 10, 11, 15, 16, 20, 21, 22, 23, 24, 25}
@@ -74,18 +70,42 @@ COLUNAS = {
 }
 GRUPOS = LINHAS
 
-SIMULATED_PRIZE_TABLE = {11: 6.0, 12: 12.0, 13: 30.0, 14: 1500.0, 15: 1800000.0}
+# Valores fixos oficiais CAIXA (11, 12, 13); 14 e 15 são apenas referência simulada
+SIMULATED_PRIZE_TABLE = {11: 7.0, 12: 14.0, 13: 35.0, 14: 1500.0, 15: 1800000.0}
 SIMULATED_CUSTO = 3.5
 
 CSV_RESULTS = 'resultados_lotofacil.csv'
-CSV_PRIZES  = 'premios_lotofacil.csv'
+CSV_PRIZES = 'premios_lotofacil.csv'
 
 _ANALYZER_CACHE = {}
+_ABSENT_CACHE = {}
 _JOINT_COUNT_CACHE = {}
 
 
 class MissingPrizeError(Exception):
     pass
+
+
+def _parse_brl_currency(val_str):
+    """Converte strings como 'R$ 1.850,25', '1850.25' ou '1.200.000,00' em float."""
+    if val_str is None:
+        return None
+    s = str(val_str).strip()
+    if not s or s in ('-', '--', 'N/A', 'NA', 'None', 'null'):
+        return None
+    s = re.sub(r'[R$\s]', '', s)
+    if ',' in s and '.' in s:
+        if s.rfind(',') > s.rfind('.'):
+            s = s.replace('.', '').replace(',', '.')
+        else:
+            s = s.replace(',', '')
+    elif ',' in s:
+        s = s.replace(',', '.')
+    try:
+        v = float(s)
+        return v if v >= 0.0 else None
+    except ValueError:
+        return None
 
 
 # ============================================================
@@ -102,7 +122,7 @@ def _try_parse_date(s):
 
 def load_all_contests(csv_file=CSV_RESULTS, verbose=True):
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(base_dir, csv_file)
+    path = csv_file if os.path.isabs(csv_file) else os.path.join(base_dir, csv_file)
     if not os.path.exists(path):
         print(f"❌ Arquivo não encontrado: {path}")
         return None
@@ -111,8 +131,9 @@ def load_all_contests(csv_file=CSV_RESULTS, verbose=True):
         text = f.read()
 
     delim = ';'
+    first_line = text.split('\n')[0] if text else ''
     for d in (';', ',', '\t'):
-        if d in text.split('\n')[0]:
+        if d in first_line:
             delim = d
             break
 
@@ -228,24 +249,36 @@ def validate_contests(contests):
 
 def load_historical_prizes(csv_file=CSV_PRIZES, verbose=True):
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    path = os.path.join(base_dir, csv_file)
+    path = csv_file if os.path.isabs(csv_file) else os.path.join(base_dir, csv_file)
     if not os.path.exists(path):
         return None
     table = {}
     with open(path, 'r', encoding='utf-8') as f:
-        rows = list(csv.reader(f, delimiter=';'))
+        sample = f.read(2048)
+        f.seek(0)
+        delim = ';' if ';' in sample else ','
+        rows = list(csv.reader(f, delimiter=delim))
     if rows and not rows[0][0].strip().isdigit():
         rows = rows[1:]
     for row in rows:
+        if len(row) < 6:
+            continue
         try:
-            conc = int(row[0])
-            prizes = {11: float(row[1]), 12: float(row[2]),
-                      13: float(row[3]), 14: float(row[4]),
-                      15: float(row[5])}
-            custo = float(row[6]) if len(row) > 6 else SIMULATED_CUSTO
-            table[conc] = {'prizes': prizes, 'custo': custo}
+            conc = int(row[0].strip())
         except Exception:
             continue
+        p11 = _parse_brl_currency(row[1])
+        p12 = _parse_brl_currency(row[2])
+        p13 = _parse_brl_currency(row[3])
+        p14 = _parse_brl_currency(row[4])
+        p15 = _parse_brl_currency(row[5])
+        if None in (p11, p12, p13, p14, p15):
+            continue
+        prizes = {11: p11, 12: p12, 13: p13, 14: p14, 15: p15}
+        custo = (_parse_brl_currency(row[6]) if len(row) > 6 else None)
+        if custo is None:
+            custo = SIMULATED_CUSTO
+        table[conc] = {'prizes': prizes, 'custo': custo}
     if verbose:
         print(f"💵 Prêmios históricos carregados: {len(table)} concursos")
     return table if table else None
@@ -267,7 +300,7 @@ def holm_correction(p_values):
 
 
 # ============================================================
-# 1. ATRASO DE k-COMBINAÇÕES
+# 1. ATRASO DE k-COMBINAÇÕES (SORTEADAS)
 # ============================================================
 class CombinationDelayAnalyzer:
     NAMES = {3: 'TRINCAS', 4: 'QUADRAS', 5: 'QUINAS', 6: 'SENAS'}
@@ -341,7 +374,7 @@ class CombinationDelayAnalyzer:
                        if combo_set <= set(c['dezenas'])]
         if len(appearances) < 2:
             return None, 0
-        gaps = [appearances[i+1] - appearances[i]
+        gaps = [appearances[i + 1] - appearances[i]
                 for i in range(len(appearances) - 1)]
         if len(gaps) < 5:
             return None, len(gaps)
@@ -470,6 +503,294 @@ def combinatorial_analysis(contests, ks=(3, 4, 5, 6), method='z_score',
                                    top_n=top_n, min_count=min_count)
         all_rows.extend(rows)
     return all_rows
+
+
+# ============================================================
+# 1b. GRUPOS AUSENTES (k=3..6 sobre as 10 dezenas ausentes)
+# ============================================================
+def _build_comb_rank_table(max_n=25, max_k=6):
+    tbl = [[0] * (max_k + 1) for _ in range(max_n + 1)]
+    for a in range(1, max_n + 1):
+        for i in range(1, max_k + 1):
+            if a - 1 >= i:
+                tbl[a][i] = comb(a - 1, i)
+    return tbl
+
+
+_ABSENT_RANK_TBL = _build_comb_rank_table(25, 6)
+
+
+def _rank_k(combo):
+    r = 0
+    for i, a in enumerate(combo, start=1):
+        r += _ABSENT_RANK_TBL[a][i]
+    return r
+
+
+def _unrank_k(r, k):
+    res = []
+    rem = r
+    for i in range(k, 0, -1):
+        a = i
+        while a <= 25 and _ABSENT_RANK_TBL[a][i] <= rem:
+            a += 1
+        a -= 1
+        res.append(a)
+        rem -= _ABSENT_RANK_TBL[a][i]
+    return tuple(reversed(res))
+
+
+class AbsentGroupAnalyzer:
+    """
+    Analisa todos os grupos de tamanho k (k=3..6) formados pelas 10 dezenas
+    ausentes em cada concurso.
+
+    Principais cuidados estatísticos:
+      - Média (μ) e desvio-padrão (σ) usam SOMENTE intervalos concluídos.
+      - Reporta explicitamente as faixas de amostra (N=0, N=1, N=2, N>=3, N>=5)
+        para não ocultar combinações raras ou tratar estimativas instáveis como
+        conclusões.
+      - Oferece `z_theo` (padronizado por μ_teo=1/P(k) e σ_teo=sqrt(1-P)/P)
+        e `delay_ratio` (atraso/E(T)), imunes ao colapso de σ amostral em N pequeno.
+    """
+    NAMES = {3: 'TERNOS AUSENTES', 4: 'QUADRAS AUSENTES',
+             5: 'QUINAS AUSENTES', 6: 'SENAS AUSENTES'}
+
+    def __init__(self, contests, k=4):
+        assert 3 <= k <= 6
+        assert contests, "histórico vazio"
+        self.k = k
+        self.contests = contests
+        self.n_contests = len(contests)
+        self.last_concurso = contests[-1]['concurso']
+        self.total_combos = comb(25, k)
+        self.p_theoretical = comb(25 - k, 10 - k) / comb(25, 10)
+        self.expected_gap = 1.0 / self.p_theoretical
+        self.sigma_theoretical = math.sqrt(1.0 - self.p_theoretical) / self.p_theoretical
+        self.expected_count = self.n_contests * self.p_theoretical
+
+        t0 = time.time()
+        self._fit()
+        self.fit_time = time.time() - t0
+
+    def _fit(self):
+        total = self.total_combos
+        k = self.k
+        n_occ = np.zeros(total, dtype=np.int32)
+        last_occ = np.zeros(total, dtype=np.int32)
+        sum_gap = np.zeros(total, dtype=np.float64)
+        sum_gap2 = np.zeros(total, dtype=np.float64)
+        max_gap = np.zeros(total, dtype=np.int32)
+
+        all_25 = set(range(1, 26))
+        tbl = _ABSENT_RANK_TBL
+        self._absent_lists = []
+
+        for c in self.contests:
+            conc = c['concurso']
+            absent = sorted(all_25 - set(c['dezenas']))
+            self._absent_lists.append((conc, absent))
+            for comb_t in combinations(absent, k):
+                r = 0
+                for pos, a in enumerate(comb_t, start=1):
+                    r += tbl[a][pos]
+                prev = last_occ[r]
+                if prev > 0:
+                    g = conc - prev
+                    sum_gap[r] += g
+                    sum_gap2[r] += g * g
+                    if g > max_gap[r]:
+                        max_gap[r] = g
+                last_occ[r] = conc
+                n_occ[r] += 1
+
+        self.n_occ = n_occ
+        self.last_occ = last_occ
+        self.max_gap = max_gap
+        self.delay = np.where(n_occ > 0, self.last_concurso - last_occ, self.n_contests)
+        self.n_gaps = np.maximum(0, n_occ - 1)
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            self.mean_gap = np.where(self.n_gaps >= 1, sum_gap / self.n_gaps, np.nan)
+            var_gap = np.where(
+                self.n_gaps >= 2,
+                (sum_gap2 - (sum_gap ** 2) / self.n_gaps) / (self.n_gaps - 1),
+                np.nan,
+            )
+            self.std_gap = np.sqrt(np.maximum(var_gap, 0.0))
+            self.z_sample = np.where(
+                (self.n_gaps >= 2) & (self.std_gap > 0),
+                (self.delay - self.mean_gap) / self.std_gap,
+                np.nan,
+            )
+        self.delay_ratio = self.delay / self.expected_gap
+        self.z_theo = (self.delay - self.expected_gap) / self.sigma_theoretical
+
+    def sample_buckets(self):
+        return {
+            'N=0': int(np.sum(self.n_occ == 0)),
+            'N=1': int(np.sum(self.n_occ == 1)),
+            'N=2': int(np.sum(self.n_occ == 2)),
+            'N>=3': int(np.sum(self.n_occ >= 3)),
+            'N>=5': int(np.sum(self.n_occ >= 5)),
+            'N>=10': int(np.sum(self.n_occ >= 10)),
+        }
+
+    def empirical_percentile(self, combo):
+        cs = set(combo)
+        occ = [conc for conc, absent in self._absent_lists if cs.issubset(absent)]
+        if len(occ) < 2:
+            return None, 0
+        gaps = [occ[i + 1] - occ[i] for i in range(len(occ) - 1)]
+        if len(gaps) < 5:
+            return None, len(gaps)
+        cur = self.last_concurso - occ[-1]
+        return sum(1 for g in gaps if g <= cur) / len(gaps) * 100.0, len(gaps)
+
+    def inspect_group(self, combo):
+        c_sorted = tuple(sorted(set(combo)))
+        if len(c_sorted) != self.k:
+            raise ValueError(f"Esperado grupo de {self.k} dezenas")
+        r = _rank_k(c_sorted)
+        emp, n_gaps_emp = self.empirical_percentile(c_sorted)
+        return {
+            'combo': c_sorted,
+            'k': self.k,
+            'count': int(self.n_occ[r]),
+            'n_gaps': int(self.n_gaps[r]),
+            'last_concurso': int(self.last_occ[r]),
+            'current_delay': int(self.delay[r]),
+            'mean_gap': float(self.mean_gap[r]) if np.isfinite(self.mean_gap[r]) else None,
+            'std_gap': float(self.std_gap[r]) if np.isfinite(self.std_gap[r]) else None,
+            'max_gap': int(self.max_gap[r]) if self.n_gaps[r] >= 1 else None,
+            'z_sample': float(self.z_sample[r]) if np.isfinite(self.z_sample[r]) else None,
+            'z_theo': float(self.z_theo[r]),
+            'delay_ratio': float(self.delay_ratio[r]),
+            'empirical_percentile': emp,
+            'n_gaps_emp': n_gaps_emp,
+        }
+
+    def rank(self, method='delay_ratio', top_n=15, min_count=1):
+        if method == 'delay':
+            scores = self.delay.astype(np.float64)
+        elif method == 'delay_ratio':
+            scores = self.delay_ratio
+        elif method == 'z_theo':
+            scores = self.z_theo
+        elif method == 'z_score':
+            scores = self.z_sample
+        else:
+            raise ValueError(f"method inválido: {method}")
+
+        mask = (self.n_occ >= min_count) & np.isfinite(scores)
+        eligible_idx = np.where(mask)[0]
+        n_excluded = self.total_combos - len(eligible_idx)
+        if len(eligible_idx) == 0:
+            return [], {'eligible': 0, 'excluded': n_excluded}
+
+        order = eligible_idx[np.argsort(-scores[eligible_idx])[:top_n]]
+        rows = []
+        for r in order:
+            combo = _unrank_k(int(r), self.k)
+            info = self.inspect_group(combo)
+            info['score'] = float(scores[r])
+            rows.append(info)
+        return rows, {'eligible': len(eligible_idx), 'excluded': n_excluded}
+
+    def summary(self):
+        return {
+            'k': self.k,
+            'total_possible': self.total_combos,
+            'p_theoretical': self.p_theoretical,
+            'expected_gap': self.expected_gap,
+            'sigma_theoretical': self.sigma_theoretical,
+            'expected_count': self.expected_count,
+            'obs_mean_count': float(np.mean(self.n_occ)),
+            'buckets': self.sample_buckets(),
+            'n_contests': self.n_contests,
+            'last_concurso': self.last_concurso,
+            'fit_time': self.fit_time,
+        }
+
+
+def get_absent_analyzer(contests, k):
+    key = (k, len(contests), contests[-1]['concurso'] if contests else None)
+    if key not in _ABSENT_CACHE:
+        _ABSENT_CACHE[key] = AbsentGroupAnalyzer(contests, k=k)
+    return _ABSENT_CACHE[key]
+
+
+def absent_dezena_stats(contests):
+    """Estatísticas de ausência individual para as 25 dezenas."""
+    n = len(contests)
+    last_conc = contests[-1]['concurso']
+    occ = [[] for _ in range(26)]
+    for c in contests:
+        present = set(c['dezenas'])
+        for d in range(1, 26):
+            if d not in present:
+                occ[d].append(c['concurso'])
+    out = []
+    for d in range(1, 26):
+        oc = occ[d]
+        n_occ = len(oc)
+        delay = (last_conc - oc[-1]) if n_occ else n
+        gaps = [oc[i + 1] - oc[i] for i in range(n_occ - 1)]
+        out.append({
+            'dezena': d, 'count': n_occ, 'freq': n_occ / n if n else 0.0,
+            'last_concurso': oc[-1] if n_occ else 0,
+            'current_delay': delay,
+            'mean_gap': float(np.mean(gaps)) if gaps else None,
+            'max_gap': int(max(gaps)) if gaps else None,
+            'f10': sum(1 for x in oc if x > last_conc - 10),
+            'f25': sum(1 for x in oc if x > last_conc - 25),
+            'f50': sum(1 for x in oc if x > last_conc - 50),
+            'f100': sum(1 for x in oc if x > last_conc - 100),
+        })
+    return out
+
+
+def print_absent_delay_ranking(analyzer, method='delay_ratio', top_n=15, min_count=1):
+    summ = analyzer.summary()
+    b = summ['buckets']
+    tot = summ['total_possible']
+    print(f"\n{'='*112}")
+    print(f"🕳️  {AbsentGroupAnalyzer.NAMES[analyzer.k]} (k={analyzer.k}) | ranking={method} | min_count={min_count}")
+    print(f"{'='*112}")
+    print(f"   Universo C(25,{analyzer.k})={tot:,} | P_teo={summ['p_theoretical']*100:.4f}% | "
+          f"E(T)={summ['expected_gap']:.2f} | E(N)={summ['expected_count']:.2f} | obs_μ(N)={summ['obs_mean_count']:.2f}")
+    print(f"   Faixas de amostra: N=0: {b['N=0']:,} ({b['N=0']/tot*100:.2f}%) | "
+          f"N=1: {b['N=1']:,} ({b['N=1']/tot*100:.2f}%) | "
+          f"N=2: {b['N=2']:,} ({b['N=2']/tot*100:.2f}%) | "
+          f"N>=3: {b['N>=3']:,} ({b['N>=3']/tot*100:.2f}%) | "
+          f"N>=5: {b['N>=5']:,} ({b['N>=5']/tot*100:.2f}%)")
+
+    rows, meta = analyzer.rank(method=method, top_n=top_n, min_count=min_count)
+    print(f"   Elegíveis no ranking: {meta['eligible']:,} | Omitidos pelo filtro/critério: {meta['excluded']:,}")
+    if not rows:
+        print("   ⚠️  Nenhum grupo elegível.")
+        return []
+
+    print(f"\n   {'#':>3} │ {'Grupo':<18} │ {'N':>4} │ {'Últ':>5} │ {'Atraso*':>7} │ "
+          f"{'A/E(T)':>6} │ {'μ(gap)':>7} │ {'σ':>6} │ {'Máx':>5} │ "
+          f"{'z_am':>7} │ {'z_teo':>6} │ {'%ileEmp':>7} │ Nota")
+    print("   " + "─" * 110)
+
+    for i, r in enumerate(rows, 1):
+        combo_s = '-'.join(f"{x:02d}" for x in r['combo'])
+        mu_s = f"{r['mean_gap']:.2f}" if r['mean_gap'] is not None else '—'
+        sd_s = f"{r['std_gap']:.2f}" if r['std_gap'] is not None else '—'
+        mx_s = f"{r['max_gap']}" if r['max_gap'] is not None else '—'
+        za_s = f"{r['z_sample']:.2f}" if r['z_sample'] is not None else '—'
+        pe_s = f"{r['empirical_percentile']:.0f}%" if r['empirical_percentile'] is not None else '—'
+        nota = "amostra<3" if r['count'] < 3 else ("amostra curta" if r['count'] < 10 else "")
+        print(f"   {i:>3} │ {combo_s:<18} │ {r['count']:>4} │ {r['last_concurso']:>5} │ "
+              f"{r['current_delay']:>7} │ {r['delay_ratio']:>6.2f} │ {mu_s:>7} │ "
+              f"{sd_s:>6} │ {mx_s:>5} │ {za_s:>7} │ {r['z_theo']:>6.2f} │ {pe_s:>7} │ {nota}")
+
+    print("\n   * Atraso atual é intervalo EM ANDAMENTO — NÃO entra em μ/σ.")
+    print("   * z_teo usa μ_teo=E(T) e σ_teo geométrico (não explode em N pequeno).")
+    return rows
 
 
 # ============================================================
@@ -632,7 +953,7 @@ class CycleAnalyzer:
         for d in range(1, 26):
             appearances = [c['concurso'] for c in self.contests
                            if d in c['dezenas']]
-            gaps = [appearances[i+1] - appearances[i]
+            gaps = [appearances[i + 1] - appearances[i]
                     for i in range(len(appearances) - 1)]
             last = appearances[-1] if appearances else None
             current_delay = (self.contests[-1]['concurso'] - last
@@ -654,8 +975,9 @@ class CycleAnalyzer:
 
         print("\n   Ciclos de cobertura por grupo (concursos REAIS):")
         for g, d in self.group_coverage_cycles().items():
+            mu_s = f"{d['mean']:.2f}" if d['mean'] is not None else '—'
             print(f"     {g}: estado={d['state']}  "
-                  f"completos={d['n_cycles']}  μ={d['mean']}  máx={d['max']}  "
+                  f"completos={d['n_cycles']}  μ={mu_s}  máx={d['max']}  "
                   f"parcial={d['current_partial']}  "
                   f"desde_última={d['concursos_desde_ultima_completa']}  "
                   f"faltam={d['missing']}")
@@ -899,8 +1221,11 @@ class FixedNumberAnalyzer:
         n = len(hits)
         p_obs = n / total if total else 0.0
         p_exp = 1.0
-        for i in range(len(self.fixas)):
-            p_exp *= (15 - i) / (25 - i)
+        if len(self.fixas) > 15:
+            p_exp = 0.0
+        else:
+            for i in range(len(self.fixas)):
+                p_exp *= (15 - i) / (25 - i)
         return {'n_total': total, 'n_hits': n,
                 'p_observed': p_obs, 'p_expected': p_exp,
                 'ratio': (p_obs / p_exp) if p_exp > 0 else None,
@@ -932,11 +1257,12 @@ class FixedNumberAnalyzer:
 
     def print_report(self):
         j = self.joint_occurrence()
+        ratio_str = f"{j['ratio']:.2f}" if j['ratio'] is not None else "—"
         print(f"\n🎯 FIXAS = {self.fixas}")
         print(f"   Aparecem juntas em {j['n_hits']}/{j['n_total']} concursos  "
               f"({j['p_observed']*100:.2f}%)")
         print(f"   Esperado se uniforme: {j['p_expected']*100:.2f}%  "
-              f"(razão obs/exp = {j['ratio']:.2f})")
+              f"(razão obs/exp = {ratio_str})")
         if j['n_hits'] < 30:
             print(f"   ⚠️  Amostra pequena (n={j['n_hits']}). "
                   f"Interpretar com cautela.")
@@ -959,29 +1285,12 @@ class FixedNumberAnalyzer:
 
 
 # ============================================================
-# 5c.5. CUSTOM NUMBER SET ANALYZER (NOVO v3.3.0)
+# 5c.5. CUSTOM NUMBER SET ANALYZER
 # ============================================================
 class CustomNumberSetAnalyzer:
     """
     Analisa quantas dezenas de um conjunto informado pelo usuário
     aparecem em cada concurso do histórico.
-
-    Exemplo: para 10 dezenas escolhidas, mede ocorrências exatas
-    de 0, 1, 2, ... até 10 acertos do conjunto.
-
-    Colunas:
-      - Frequência:  nº de concursos com exatamente N acertos
-      - %:           fração do total
-      - % acum:      fração com ≥ N acertos (leitura de baixo pra cima)
-      - Último:      concurso da última ocorrência
-      - Atraso:      concursos desde a última ocorrência
-      - Média:       n_contests / count → "1 em X"
-      - Maior:       máximo intervalo observado (inclui o atual)
-      - Teórico:     P(hipergeométrica) se sorteio uniforme
-      - exp:         Teórico × n_contests
-      - obs/exp:     razão observado / esperado (~1 = conforme acaso)
-
-    Atraso e frequência histórica NÃO são previsões.
     """
 
     def __init__(self, contests, dezenas):
@@ -1006,16 +1315,10 @@ class CustomNumberSetAnalyzer:
 
     @staticmethod
     def _theoretical_prob(k, hits):
-        """
-        Probabilidade hipergeométrica de exatamente `hits`
-        dezenas selecionadas aparecerem em um sorteio de 15.
-        """
         if hits < max(0, k - 10) or hits > min(k, 15):
             return 0.0
-
         numerador = comb(k, hits) * comb(25 - k, 15 - hits)
         denominador = comb(25, 15)
-
         return numerador / denominador
 
     def _calculate(self):
@@ -1038,7 +1341,7 @@ class CustomNumberSetAnalyzer:
 
                 gaps = [appearances[0] - self.first_concurso]
                 gaps.extend(appearances[i] - appearances[i - 1] - 1
-                    for i in range(1, len(appearances)))
+                            for i in range(1, len(appearances)))
                 gaps.append(delay)
 
                 max_gap = max(gaps)
@@ -1082,11 +1385,8 @@ class CustomNumberSetAnalyzer:
         )
         print("-" * 120)
 
-        # % acumulada: fração de concursos com pelo menos N acertos.
-        # Acumula do maior número de acertos para o menor.
         cum_up = {}
         acc = 0.0
-
         for hits in sorted(self.stats.keys(), reverse=True):
             acc += self.stats[hits]['frequency']
             cum_up[hits] = acc
@@ -1119,12 +1419,11 @@ class CustomNumberSetAnalyzer:
             )
 
         print("\nObservações:")
-        print("  • Frequência = nº de concursos com exatamente aquela")
-        print("    quantidade de dezenas selecionadas.")
+        print("  • Frequência = nº de concursos com exatamente aquela quantidade.")
         print("  • % acum = fração de concursos com ≥ `Qtde` dezenas.")
         print("  • Atraso = concursos desde a última ocorrência.")
         print("  • Média = total de concursos / frequência absoluta.")
-        print("  • Maior = máximo intervalo observado (inclui o atual).")
+        print("  • Maior = máximo intervalo observado (inclui inicial/atual).")
         print("  • Teórico = P(hipergeométrica) se o sorteio fosse uniforme.")
         print("  • obs/exp ≈ 1 → conforme esperado por acaso.")
         print("  • Atraso e frequência NÃO são previsões.")
@@ -1186,14 +1485,14 @@ class StructuralPatternAnalyzer:
             run = 1
             mx = 1
             for i in range(1, len(d)):
-                if d[i] - d[i-1] == 1:
+                if d[i] - d[i - 1] == 1:
                     run += 1
                     mx = max(mx, run)
                 else:
                     run = 1
             max_runs.append(mx)
-            n_pairs_cons.append(sum(1 for i in range(len(d)-1)
-                                    if d[i+1] - d[i] == 1))
+            n_pairs_cons.append(sum(1 for i in range(len(d) - 1)
+                                    if d[i + 1] - d[i] == 1))
 
         def _stat(vals):
             arr = np.array(vals, dtype=float)
@@ -1216,14 +1515,14 @@ class StructuralPatternAnalyzer:
                 counts[x % 10] += 1
                 total += 1
         return {'n_total': total, 'counts': counts.tolist(),
-                'freq': (counts / total).tolist() if total else [0]*10}
+                'freq': (counts / total).tolist() if total else [0] * 10}
 
     def adjacent_distances(self):
         all_dist = []
         for c in self.contests:
             d = sorted(c['dezenas'])
             for i in range(len(d) - 1):
-                all_dist.append(d[i+1] - d[i])
+                all_dist.append(d[i + 1] - d[i])
         if not all_dist:
             return {'n': 0, 'mean': None, 'p50': None, 'max': None,
                     'distribution': {}}
@@ -1240,7 +1539,7 @@ class StructuralPatternAnalyzer:
             return {'mean': None, 'distribution': {}}
         reps = []
         for i in range(1, len(self.contests)):
-            prev = set(self.contests[i-1]['dezenas'])
+            prev = set(self.contests[i - 1]['dezenas'])
             curr = set(self.contests[i]['dezenas'])
             reps.append(len(prev & curr))
         arr = np.array(reps, dtype=float)
@@ -1312,13 +1611,6 @@ class AdaptiveGameScorer:
 # 5f-pre. DP para contar matrizes 5×5 0-1 com somas fixadas
 # ============================================================
 def _count_joint_matrices_cached(row_sums, col_sums):
-    """
-    Número de matrizes 5×5 0-1 com somas de linha = row_sums
-    e somas de coluna = col_sums.
-
-    Equivale ao número de 15-subconjuntos de {1..25} que produzem a
-    distribuição conjunta (row_sums, col_sums). DP com memoização.
-    """
     key = (tuple(row_sums), tuple(col_sums))
     if key in _JOINT_COUNT_CACHE:
         return _JOINT_COUNT_CACHE[key]
@@ -1914,22 +2206,34 @@ def generate_random_unrestricted(rng, n_games):
 
 
 class GeneratorAdapter:
+    CANDIDATE_MODULES = (
+        'lotofacil_lab_v50_1_4',
+        'lotofacil_v50_1_4',
+        'lotofacil_v50',
+        'lotofacil_v495',
+        'lotofacil_v49_5',
+        'lotofacil',
+    )
+
     def __init__(self, verbose=True):
         self.verbose = verbose
+        self.module_name = None
         self.module = self._try_import()
         self.signature_ok = self._check_signature()
         self.available = self.module is not None and self.signature_ok
         if verbose:
             if self.available:
-                print("✅ v49.5 importado — PortfolioOptimizer disponível")
+                print(f"✅ Gerador '{self.module_name}' importado — PortfolioOptimizer disponível")
             else:
-                print("⚠️  v49.5 NÃO disponível — backtest com gerador real "
+                print("⚠️  Gerador externo NÃO disponível — backtest com gerador real "
                       "NÃO será executado")
 
     def _try_import(self):
-        for name in ('lotofacil_v495', 'lotofacil_v49_5', 'lotofacil'):
+        for name in self.CANDIDATE_MODULES:
             try:
-                return importlib.import_module(name)
+                mod = importlib.import_module(name)
+                self.module_name = name
+                return mod
             except Exception:
                 continue
         return None
@@ -2099,7 +2403,7 @@ def walk_forward_backtest(contests, n_test=20, n_games=5,
     print(f"   window_profile={window_profile} | pct={pct} | "
           f"prize_mode={prize_mode}")
     if not real_available:
-        print("   ⚠️  v49.5 indisponível → braço 'generator_real' "
+        print("   ⚠️  Gerador externo indisponível → braço 'generator_real' "
               "NÃO será testado")
     print(f"{'='*100}")
     t0 = time.time()
@@ -2701,10 +3005,14 @@ def export_full_report_txt(contests, delays_all, bt_result=None,
               f"universo={summ['total_possible']:,}  "
               f"P={summ['p_theoretical']*100:.3f}%")
             for r in rows_k[:10]:
+                mu_s = f"{r['mean_gap']:.2f}" if r.get('mean_gap') is not None else '—'
+                z_s = f"{r['z_score']:.2f}" if r.get('z_score') is not None else '—'
+                emp_s = (f"{r['empirical_percentile']:.0f}%"
+                         if r.get('empirical_percentile') is not None else '—')
                 w(f"  {r['rank']:>2}. {r['combo']}  "
-                  f"atraso={r['current_delay']}  μ={r['mean_gap']:.2f}  "
+                  f"atraso={r['current_delay']}  μ={mu_s}  "
                   f"máx={r['max_gap']}  N={r['count']}  "
-                  f"z={r['z_score']:.2f}  %ileEmp={r['empirical_percentile']}")
+                  f"z={z_s}  %ileEmp={emp_s}")
 
     w("\n" + "=" * 100)
     w("2. ANÁLISE ESTRUTURAL")
@@ -2728,8 +3036,9 @@ def export_full_report_txt(contests, delays_all, bt_result=None,
     w("=" * 100)
     ca = CycleAnalyzer(contests)
     for g, d in ca.group_coverage_cycles().items():
+        mu_s = f"{d['mean']:.2f}" if d['mean'] is not None else '—'
         w(f"\n{g}: estado={d['state']}  completos={d['n_cycles']}  "
-          f"μ={d['mean']}  máx={d['max']}  parcial={d['current_partial']}  "
+          f"μ={mu_s}  máx={d['max']}  parcial={d['current_partial']}  "
           f"desde_última={d['concursos_desde_ultima_completa']}  "
           f"faltam={d['missing']}")
 
@@ -2815,7 +3124,7 @@ def export_full_report_txt(contests, delays_all, bt_result=None,
     w("Atraso NÃO é previsão. P(k-comb) e P(posição) são referências.")
     w("Atraso atual é intervalo EM ANDAMENTO — não entra em μ/σ.")
     w("Ciclos usam CONCURSOS REAIS, não índice da lista.")
-    w("ROI 'simulated' usa tabela fixa — NÃO é rentabilidade histórica.")
+    w("ROI 'simulated' usa tabela fixa (11=7, 12=14, 13=35) — NÃO é rentabilidade histórica.")
     w("ROI 'historical' exige premios_lotofacil.csv; concursos sem prêmio")
     w("  são EXCLUÍDOS do ROI (contados à parte).")
     w("Comparações usam teste bilateral + IC95 bootstrap + Holm.")
@@ -3204,6 +3513,7 @@ def main():
         print("[9]  Analisar fixas vs estrutura histórica")
         print("[10] Analisar padrões pequenos")
         print("[11] Linhas e colunas (volante 5×5)")
+        print("[12] Análise de grupos ausentes (k=3..6)")
         print("[0]  Sair")
         op = input("Escolha: ").strip()
 
@@ -3254,7 +3564,7 @@ def main():
                              or "100")
             except Exception:
                 n_test, n_games, window = 20, 5, 100
-            use_real = (input("   Tentar importar v49.5? (s/n) [s]: ")
+            use_real = (input("   Tentar importar gerador? (s/n) [s]: ")
                         .strip().lower() != 'n')
             walk_forward_backtest(contests, n_test=n_test, n_games=n_games,
                                   use_real_generator=use_real,
@@ -3328,6 +3638,29 @@ def main():
                     .strip().lower() == 's')
             if save:
                 lc.export_csvs()
+
+        elif op == '12':
+            print("\n   [1] Ternos (k=3)  [2] Quadras (k=4)  [3] Quinas (k=5)  "
+                  "[4] Senas (k=6)  [5] Todos")
+            c = input("   Escolha [5]: ").strip() or "5"
+            ks = {'1': (3,), '2': (4,), '3': (5,), '4': (6,),
+                  '5': (3, 4, 5, 6)}.get(c, (3, 4, 5, 6))
+            print("\n   Ranking: [1] delay_ratio (atraso/E(T))  [2] z_theo  "
+                  "[3] delay  [4] z_score amostral")
+            mc = input("   Escolha [1]: ").strip() or "1"
+            method = {'1': 'delay_ratio', '2': 'z_theo',
+                      '3': 'delay', '4': 'z_score'}.get(mc, 'delay_ratio')
+            try:
+                min_c = int(input("   min_count [1]: ").strip() or "1")
+            except Exception:
+                min_c = 1
+            try:
+                top_n = int(input("   Top N [15]: ").strip() or "15")
+            except Exception:
+                top_n = 15
+            for k in ks:
+                an = get_absent_analyzer(contests, k)
+                print_absent_delay_ranking(an, method=method, top_n=top_n, min_count=min_c)
 
         elif op == '0':
             print("\nAté logo.")
