@@ -65,11 +65,13 @@ except ImportError as e:
     print(f"[ERROR] Não foi possível importar facilmc13.py em {_HERE}: {e}")
     sys.exit(1)
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 APP_NAME = "MC12-AI"
 REQUIRED_THRESHOLDS = (12, 13, 14, 15)
 OBJECTIVE_KEYS = ("cov_12", "cov_13", "cov_14", "cov_15")
 PRIMARY_THRESHOLD = 13
+_MOVE_DIAGNOSTICS = {"bounds_rejects": {t: 0 for t in REQUIRED_THRESHOLDS},
+                     "invalid_rejects": 0, "tabu_rejects": 0}
 
 
 class Stage:
@@ -309,6 +311,17 @@ class AIConfig:
     memory_safety_ratio: float = 0.75
 
     def __post_init__(self):
+        float_fields = (
+            "pool_growth_factor", "pool_shrink_factor",
+            "shortlist_quota_12", "shortlist_quota_13",
+            "shortlist_quota_high", "vns_shake_prob",
+            "annealing_t0", "annealing_tf", "annealing_2x2_prob",
+            "annealing_target_acceptance", "mab_epsilon",
+            "memory_safety_ratio")
+        for field_name in float_fields:
+            value = float(getattr(self, field_name))
+            if not math.isfinite(value):
+                raise ValueError(f"{field_name} deve ser finito")
         if not isinstance(self.n_jogos, int) or self.n_jogos < 1:
             raise ValueError("n_jogos >= 1")
         if self.n_jogos > 100:
@@ -1099,11 +1112,39 @@ def _evaluate_move(ws, ce, removals, additions, config,
       5. SA (score >= 0 auto, < 0 probabilístico)
       6. extra_criterion (usado por MC12+ reference)
     """
+    # Validate the move contract before calculating deltas. This function is
+    # deliberately pure: invalid moves are rejected without touching ws.
+    removals = [int(x) for x in removals]
+    additions = [int(x) for x in additions]
+    wallet = [int(x) for x in ws.get("wallet", [])]
+    wallet_set = set(wallet)
+    pool_size = ce.pool_size()
+    if not removals or len(removals) != len(additions):
+        _MOVE_DIAGNOSTICS["invalid_rejects"] += 1
+        return False, {t: 0 for t in ce.coverage}
+    if len(set(removals)) != len(removals) or len(set(additions)) != len(additions):
+        _MOVE_DIAGNOSTICS["invalid_rejects"] += 1
+        return False, {t: 0 for t in ce.coverage}
+    if any(c not in wallet_set for c in removals):
+        _MOVE_DIAGNOSTICS["invalid_rejects"] += 1
+        return False, {t: 0 for t in ce.coverage}
+    if any(c < 0 or c >= pool_size for c in removals + additions):
+        _MOVE_DIAGNOSTICS["invalid_rejects"] += 1
+        return False, {t: 0 for t in ce.coverage}
+    if set(removals) & set(additions):
+        _MOVE_DIAGNOSTICS["invalid_rejects"] += 1
+        return False, {t: 0 for t in ce.coverage}
+    resulting = (wallet_set - set(removals)) | set(additions)
+    if len(resulting) != len(wallet):
+        _MOVE_DIAGNOSTICS["invalid_rejects"] += 1
+        return False, {t: 0 for t in ce.coverage}
+
     deltas = _compute_deltas_only(ws, ce, removals, additions)
 
     # 1. HARD BOUNDS
     for t in REQUIRED_THRESHOLDS:
         if deltas.get(t, 0) < -getattr(config, f"max_loss_{t}"):
+            _MOVE_DIAGNOSTICS["bounds_rejects"][t] += 1
             return False, deltas
 
     # 2. Tabu
@@ -1125,6 +1166,8 @@ def _evaluate_move(ws, ce, removals, additions, config,
                     and any(a > b for a, b in zip(new_obj,
                                                     aspiration_objectives))):
                 dominated = True
+        if not dominated:
+            _MOVE_DIAGNOSTICS["tabu_rejects"] += 1
         return dominated, deltas
 
     # 3. Dominância
@@ -1157,8 +1200,23 @@ def _evaluate_move(ws, ce, removals, additions, config,
 # ------------------------------------------------------------------
 def _verify_consistency(ws, ce, candidate_ids=None):
     """[B4] Verifica wallet + draw_cov + n_cov + wallet_ids."""
-    fresh = ce.build_wallet_state(ws["wallet"],
-                                   candidate_ids=candidate_ids)
+    wallet = [int(x) for x in ws["wallet"]]
+    if len(wallet) != len(set(wallet)):
+        raise RuntimeError("Inconsistência: wallet contém candidatos duplicados")
+    if any(c < 0 or c >= ce.pool_size() for c in wallet):
+        raise RuntimeError("Inconsistência: índice de wallet fora do pool")
+    fresh = ce.build_wallet_state(wallet, candidate_ids=candidate_ids)
+    if candidate_ids is not None:
+        expected_ids = [int(candidate_ids[c]) for c in wallet]
+        if "wallet_ids" not in ws or ws["wallet_ids"] != expected_ids:
+            raise RuntimeError(
+                f"Inconsistência wallet_ids: stored={ws.get('wallet_ids')} "
+                f"expected={expected_ids}")
+    counts = [int(ws[f"n_cov_{t}"]) for t in REQUIRED_THRESHOLDS]
+    if any(a < b for a, b in zip(counts, counts[1:])):
+        raise RuntimeError(f"Hierarquia de cobertura violada: {counts}")
+    if any(c < 0 or c > ce.n_draws for c in counts):
+        raise RuntimeError(f"Contagem de cobertura fora dos limites: {counts}")
     for t in ce.coverage:
         if not np.array_equal(ws[f"draw_cov_{t}"],
                                fresh[f"draw_cov_{t}"]):
@@ -1169,12 +1227,6 @@ def _verify_consistency(ws, ce, candidate_ids=None):
                 f"Inconsistência n_cov_{t}: "
                 f"stored={ws[f'n_cov_{t}']} vs "
                 f"fresh={fresh[f'n_cov_{t}']}")
-    if candidate_ids is not None and "wallet_ids" in ws:
-        if ws["wallet_ids"] != fresh.get("wallet_ids"):
-            raise RuntimeError(
-                f"Inconsistência wallet_ids: "
-                f"stored={ws['wallet_ids'][:3]} vs "
-                f"fresh={fresh.get('wallet_ids', [])[:3]}")
 
 
 def _commit_move(ws, ce, removals, additions, deltas,
@@ -1188,9 +1240,29 @@ def _commit_move(ws, ce, removals, additions, deltas,
     snap_wallet = list(ws["wallet"])
     snap_dc = {t: ws[f"draw_cov_{t}"].copy() for t in ce.coverage}
     snap_n = {t: ws[f"n_cov_{t}"] for t in ce.coverage}
+    had_wallet_ids = "wallet_ids" in ws
     snap_ids = list(ws.get("wallet_ids", []))
 
     try:
+        if wallet_updates is not None:
+            positions = [int(pos) for pos, _ in wallet_updates]
+            if len(positions) != len(set(positions)):
+                raise ValueError("wallet_updates contém posições duplicadas")
+            if any(pos < 0 or pos >= len(ws["wallet"]) for pos in positions):
+                raise IndexError("wallet_updates contém posição inválida")
+        if len(set(int(x) for x in removals)) != len(removals):
+            raise ValueError("removals contém duplicatas")
+        if len(set(int(x) for x in additions)) != len(additions):
+            raise ValueError("additions contém duplicatas")
+        if wallet_updates is not None:
+            old_at_positions = {snap_wallet[int(pos)] for pos, _ in wallet_updates}
+            new_at_positions = {int(new_val) for _, new_val in wallet_updates}
+            if old_at_positions != set(int(x) for x in removals):
+                raise ValueError("wallet_updates não corresponde a removals")
+            if new_at_positions != set(int(x) for x in additions):
+                raise ValueError("wallet_updates não corresponde a additions")
+        if set(int(x) for x in removals) & set(int(x) for x in additions):
+            raise ValueError("movimento contém jogo simultaneamente removido e adicionado")
         # 1. Wallet updates
         if wallet_updates:
             for pos, new_val in wallet_updates:
@@ -1213,7 +1285,13 @@ def _commit_move(ws, ce, removals, additions, deltas,
                     f"n_cov_{t}={ncv} fora de [0, {ce.n_draws}] — "
                     f"indica corrupção de estado")
 
-        # 5. Full verify (opcional, após commit completo)
+        # 5. Nested threshold invariant: coverage at >=12 must dominate >=13...
+        counts = [int(ws[f"n_cov_{t}"]) for t in REQUIRED_THRESHOLDS]
+        if any(a < b for a, b in zip(counts, counts[1:])):
+            raise RuntimeError(
+                f"Hierarquia de cobertura violada: {counts}")
+
+        # 6. Full verify (opcional, após commit completo)
         if verify:
             _verify_consistency(ws, ce, candidate_ids)
     except BaseException:
@@ -1222,8 +1300,10 @@ def _commit_move(ws, ce, removals, additions, deltas,
         for t in ce.coverage:
             ws[f"draw_cov_{t}"][:] = snap_dc[t]
             ws[f"n_cov_{t}"] = snap_n[t]
-        if snap_ids:
+        if had_wallet_ids:
             ws["wallet_ids"] = snap_ids
+        else:
+            ws.pop("wallet_ids", None)
         raise
 
 
@@ -1415,6 +1495,7 @@ def operator_lns(ws, ce, shortlist, config, rng, candidate_ids=None):
         snap_wallet = list(ws["wallet"])
         snap_dc = {t: ws[f"draw_cov_{t}"].copy() for t in ce.coverage}
         snap_n = {t: ws[f"n_cov_{t}"] for t in ce.coverage}
+        had_wallet_ids = "wallet_ids" in ws
         snap_ids = list(ws.get("wallet_ids", []))
         old_obj = _wallet_objectives_tuple(ws)
         old_weighted = sum(
@@ -1426,8 +1507,10 @@ def operator_lns(ws, ce, shortlist, config, rng, candidate_ids=None):
             for t in ce.coverage:
                 ws[f"draw_cov_{t}"][:] = snap_dc[t]
                 ws[f"n_cov_{t}"] = snap_n[t]
-            if snap_ids:
+            if had_wallet_ids:
                 ws["wallet_ids"] = list(snap_ids)
+            else:
+                ws.pop("wallet_ids", None)
 
         try:
             positions = rng.choice(n_jogos, size=k_destroy, replace=False)
@@ -1679,7 +1762,15 @@ def operator_annealing(ws, ce, shortlist, config, rng,
                     improvements += 1
                     stats["improvements"] += 1
 
+    stats["acceptance_rate"] = (
+        stats["accepted"] / max(1, stats["attempted"]))
+    operator_annealing.last_stats = dict(stats)
     return improvements
+
+
+operator_annealing.last_stats = {
+    "attempted": 0, "accepted": 0, "improvements": 0,
+    "acceptance_rate": 0.0}
 
 
 def operator_complementarity(ws, ce, shortlist, config, rng,
@@ -1783,15 +1874,18 @@ class MC12AI:
         self.effective_train_draws = config.n_draws_treino
         self.effective_block_size = config.block_size
         self._train_draws = None
+        self._train_draws_signature = None
         self._rng = np.random.default_rng(config.seed_master)
 
     def _get_train_draws(self, n_draws, blk_size):
+        seed = int(self.config.seed_master + 1000)
+        signature = (int(n_draws), int(blk_size), seed)
         if (self._train_draws is not None
-                and len(self._train_draws) == n_draws):
+                and self._train_draws_signature == signature):
             return self._train_draws
-        draws = _generate_train_draws(n_draws, blk_size,
-                                      self.config.seed_master + 1000)
+        draws = _generate_train_draws(n_draws, blk_size, seed)
         self._train_draws = draws
+        self._train_draws_signature = signature
         return draws
 
     def load_universe(self, criteria_or_path="jogos_criterios.txt"):
@@ -1915,8 +2009,6 @@ class MC12AI:
         """[B11] Atomic: build em temp, assign depois."""
         n_draws, blk_size, est_mb = fit_budget_to_memory(
             self.config, self.pool.size)
-        self.effective_train_draws = n_draws
-        self.effective_block_size = blk_size
         draws = self._get_train_draws(n_draws, blk_size)
         temp_engine = CoverageEngine(self.pool.masks, draws, blk_size)
         temp_engine.build_all(thresholds=self.config.thresholds)
@@ -1929,6 +2021,8 @@ class MC12AI:
         check_memory_budget(self.config, "após construir cobertura")
         # Assign only after full build + verify
         self.coverage_engine = temp_engine
+        self.effective_train_draws = n_draws
+        self.effective_block_size = blk_size
         self.stage = Stage.COVERAGE
 
     def initialize_wallets(self):
@@ -2469,30 +2563,41 @@ class MC12AI:
             self._rng = saved["_rng"]
             self.stage = saved["stage"]
 
+        # Hierarchical summary: average paired evaluation seeds within each
+        # optimization seed, then calculate uncertainty across opt seeds.
         agg = {}
         for name in ["mc12", "mc12_plus", "mc12_ai"]:
             agg[name] = {}
             for metric in ["val", "test"]:
                 agg[name][metric] = {}
                 for t in REQUIRED_THRESHOLDS:
-                    all_obs = []
-                    for od in opt_results:
-                        for s_eval in range(n_eval_seeds):
-                            all_obs.append(od[name][s_eval][metric][t])
-                    agg[name][metric][t] = agg_with_t_ci(all_obs)
+                    per_opt = [
+                        float(np.mean([od[name][se][metric][t]
+                                       for se in range(n_eval_seeds)]))
+                        for od in opt_results
+                    ]
+                    summary = agg_with_t_ci(per_opt)
+                    summary["n_eval_seeds_per_opt"] = n_eval_seeds
+                    summary["n_opt_seeds"] = n_opt_seeds
+                    agg[name][metric][t] = summary
         deltas = {}
         for name in ["mc12_plus", "mc12_ai"]:
             deltas[name] = {}
             for metric in ["val", "test"]:
                 deltas[name][metric] = {}
                 for t in REQUIRED_THRESHOLDS:
-                    diffs = []
+                    per_opt_diffs = []
                     for od in opt_results:
-                        for s_eval in range(n_eval_seeds):
-                            diffs.append(
-                                od[name][s_eval][metric][t]
-                                - od["mc12"][s_eval][metric][t])
-                    deltas[name][metric][t] = agg_with_t_ci(diffs)
+                        paired = [
+                            od[name][se][metric][t]
+                            - od["mc12"][se][metric][t]
+                            for se in range(n_eval_seeds)
+                        ]
+                        per_opt_diffs.append(float(np.mean(paired)))
+                    summary = agg_with_t_ci(per_opt_diffs)
+                    summary["n_eval_seeds_per_opt"] = n_eval_seeds
+                    summary["n_opt_seeds"] = n_opt_seeds
+                    deltas[name][metric][t] = summary
 
         self.benchmark_results = {
             "n_opt_seeds": n_opt_seeds,
@@ -2828,46 +2933,42 @@ def run_tests(verbose=True):
     except Exception as e:
         _rec("B2_verify_after_commit", False, str(e))
 
-    # 6. [B3] Atomic rollback on exception
+    # 6. [B3] Atomic rollback on exception (deterministic; no skip)
     try:
-        cfg = _small_config(n_jogos=3, max_loss_12=5, max_loss_13=5)
-        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        cfg = _small_config(n_jogos=3, max_loss_12=5, max_loss_13=5,
+                            max_loss_14=5, max_loss_15=5)
+        pool = AdaptivePool(cfg); pool.initial(mc.Criteria())
         draws = _generate_train_draws(2000, 500, 42 + 1000)
-        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        ce = CoverageEngine(pool.masks, draws, 500); ce.build_all()
         w = list(mc.greedy_select(ce.coverage[12], 3))
         ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
-        wallet_set = set(w)
-        for c in range(cfg.n_candidatos_inicial):
-            if c in wallet_set:
-                continue
-            accepted, deltas = _evaluate_move(
-                ws, ce, [w[0]], [c], cfg)
-            if accepted:
-                # Inject failure via monkey-patching _verify_consistency
-                original_verify = _verify_consistency
-                def failing_verify(*args, **kwargs):
-                    raise RuntimeError("simulated verify failure")
-                snap_w = list(ws["wallet"])
-                snap_12 = ws["n_cov_12"]
-                try:
-                    _verify_consistency = failing_verify
-                    try:
-                        _commit_move(ws, ce, [w[0]], [c], deltas,
-                                     wallet_updates=[(0, c)],
-                                     candidate_ids=pool.candidate_ids,
-                                     verify=True)
-                        rolled_back = False
-                    except RuntimeError:
-                        rolled_back = True
-                finally:
-                    _verify_consistency = original_verify
-                ok = (rolled_back and list(ws["wallet"]) == snap_w
-                      and ws["n_cov_12"] == snap_12)
-                _rec("B3_atomic_rollback", ok,
-                     f"rolled_back={rolled_back}")
-                break
-        else:
-            _rec("B3_atomic_rollback", True, "no accepted move (skip)")
+        candidate = next(c for c in range(pool.size) if c not in set(w))
+        deltas = _compute_deltas_only(ws, ce, [w[0]], [candidate])
+        snap_wallet = list(ws["wallet"])
+        snap_ids = list(ws["wallet_ids"])
+        snap_dc = {t: ws[f"draw_cov_{t}"].copy() for t in ce.coverage}
+        snap_n = {t: ws[f"n_cov_{t}"] for t in ce.coverage}
+        original_verify = globals()["_verify_consistency"]
+        def failing_verify(*args, **kwargs):
+            raise RuntimeError("simulated verify failure")
+        rolled_back = False
+        try:
+            globals()["_verify_consistency"] = failing_verify
+            try:
+                _commit_move(ws, ce, [w[0]], [candidate], deltas,
+                             wallet_updates=[(0, candidate)],
+                             candidate_ids=pool.candidate_ids, verify=True)
+            except RuntimeError as exc:
+                rolled_back = "simulated verify failure" in str(exc)
+        finally:
+            globals()["_verify_consistency"] = original_verify
+        ok = (rolled_back and ws["wallet"] == snap_wallet
+              and ws["wallet_ids"] == snap_ids
+              and all(np.array_equal(ws[f"draw_cov_{t}"], snap_dc[t])
+                      for t in ce.coverage)
+              and all(ws[f"n_cov_{t}"] == snap_n[t] for t in ce.coverage))
+        _rec("B3_atomic_rollback", ok,
+             f"rolled_back={rolled_back}; all_fields_restored={ok}")
     except Exception as e:
         _rec("B3_atomic_rollback", False, str(e))
 
@@ -3061,9 +3162,9 @@ def run_tests(verbose=True):
               and br["n_opt_seeds"] == 2
               and br["n_eval_seeds"] == 2
               and br["design"] == "cross_opt_x_eval"
-              and br["aggregate"]["mc12_ai"]["test"][13]["n"] == 4)
+              and br["aggregate"]["mc12_ai"]["test"][13]["n"] == 2)
         _rec("B14_benchmark_cross_design", ok,
-             f"n_obs={br['aggregate']['mc12_ai']['test'][13]['n'] if br else 0}")
+             f"n_opt={br['aggregate']['mc12_ai']['test'][13]['n'] if br else 0}")
     except Exception as e:
         _rec("B14_benchmark_cross_design", False, str(e))
 
@@ -3118,7 +3219,8 @@ def run_tests(verbose=True):
         _rec("mc12ai_full_run_small",
              ai.best_by_12 is not None
              and ai.best_by_12["n_cov_12"] > 0
-             and "best_by_12" in ai.validation_results
+             and bool(ai.validation_results)
+             and "baseline_greedy" in ai.validation_results
              and sizes_ok)
     except Exception as e:
         _rec("mc12ai_full_run_small", False, str(e))
