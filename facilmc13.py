@@ -2,23 +2,31 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — LAB MC 13+  (v1.3 — Estabilização)
-Correções sobre v1.2 (auditoria):
+LOTOFÁCIL — LAB MC 13+  (v1.3.1)
+Correções sobre v1.3 (patches cirúrgicos):
 
-  [P1] FIX FATAL: SEMIFIXAS era lido como FIXAS (substring 'FIXA' em 'SEMIFIXA').
-       Ordem de checagem: SEMI → EXCLU → FIXA.
-  [P2] Teste do parser de grupos: usa grupo SEM 8 e SEM 12 para provar
-       que min/max não contaminam as dezenas.
-  [P3] Memória: nova função measure_memory_peak_mb() com tracemalloc +
-       resource.getrusage. Modo --probe-memory mede pico real em
-       operação representativa e imprime estimativa vs real.
-  [P4] Walk-forward comparativo com baseline aleatório (mesma pool,
-       mesma janela) + agregação por concurso + std entre janelas.
-       historical_eval() agora devolve per_contest_max_hits.
-  [P5] Baseline condicionado: teste de uniformidade básico (gera N
-       carteiras, verifica taxa de sucesso e distribuição de exposição).
+  [1] Criteria.legacy_rules + summary()['legacy_rules']
+  [2] _try_parse_legacy() — compatibilidade com jogos_criterios.txt
+      do facilv30 (16/17/18 dezenas → limite 13; 19 → limite 14;
+      linha de 20 dezenas → erro explícito até decisão manual)
+  [3] parse_criteria_file() — legacy tem precedência (formato
+      detectado = 'legacy')
+  [4] generate_candidates() aplica legacy_rules de fato (não só lê)
+  [5] baseline_unrestricted() — FIX: rng.choice(25) → np.arange(1, 26)
+  [6] teste legacy_criteria_real_file (contra arquivo real)
+  [7] evaluate_wallet() — guard para carteira vazia
+  [8] local_search() — parâmetro target_size + callers propagam
 
-Preserva v1.0, v1.1 e v1.2 como histórico.
+DECISÃO PENDENTE (linha de 20 dezenas):
+  O facilv30 ignorava essa linha. A v1.3.1 mantém o comportamento
+  de lançar ValueError até que a regra seja definida manualmente.
+  Opções:
+    A) ignorar (igual facilv30)
+    B) limit = 14 (mesma regra de 19 dezenas)
+    C) limit = 15 (nenhuma restrição efetiva)
+  Escolha em _try_parse_legacy(), seção `if len(nums) == 20:`.
+
+Preserva v1.0, v1.1, v1.2 e v1.3 como histórico.
 """
 
 import os
@@ -38,7 +46,7 @@ from dataclasses import dataclass, field, asdict, replace
 
 import numpy as np
 
-VERSION = "1.3"
+VERSION = "1.3.1"
 
 ALL_NUMS = tuple(range(1, 26))
 N_NUMS = 25
@@ -82,10 +90,9 @@ def mask_popcount(mask):
 
 
 # ============================================================
-# [P3] MEMÓRIA REAL
+# MEMÓRIA
 # ============================================================
 def get_rss_peak_mb():
-    """Pico de RSS do processo (Linux: KB; macOS: bytes)."""
     try:
         import resource
         usage = resource.getrusage(resource.RUSAGE_SELF)
@@ -97,7 +104,6 @@ def get_rss_peak_mb():
 
 
 def measure_memory_peak_mb(fn, *args, **kwargs):
-    """Executa fn e reporta pico tracemalloc (Python + numpy via hooks)."""
     tracemalloc.start()
     try:
         result = fn(*args, **kwargs)
@@ -156,34 +162,17 @@ class MCConfig:
             raise ValueError("thresholds devem estar em [11, 15].")
 
 
-# ============================================================
-# ESTIMADOR DE MEMÓRIA (não-bloqueante: só dimensiona)
-# ============================================================
 def estimate_memory_peak_mb(config, n_cand_override=None):
-    """
-    Estimativa operacional com componentes discriminados.
-    Não é garantia — use --probe-memory para medir real.
-
-    Componentes estimados:
-      Bloco MC: and_result uint32 + lo + hi + LUT + hits uint8
-                + covered bool (uma cópia)
-      Esparso: indices int32 (nnz) + indptr int64 (n_cand)
-      which_row: int32 (nnz)
-      draw_cov: int16 (n_draws)
-      marginal: int64 (n_cand)
-    """
     n_cand = n_cand_override if n_cand_override else config.n_candidatos
     n_draws_ref = max(config.n_draws_treino, config.n_draws_validacao,
                       config.n_draws_teste)
-
-    block_bytes = n_cand * config.block_size * 18  # +3 do "covered" bool
+    block_bytes = n_cand * config.block_size * 18
     nnz_est = int(n_cand * n_draws_ref * 0.025)
     indices_bytes = nnz_est * 4
     indptr_bytes = n_cand * 8
     which_row_bytes = nnz_est * 4
     draw_cov_bytes = n_draws_ref * 2
     marginal_bytes = n_cand * 8
-
     total = (block_bytes + indices_bytes + indptr_bytes + which_row_bytes +
              draw_cov_bytes + marginal_bytes) * 1.3
     return total / (1024 * 1024)
@@ -224,15 +213,10 @@ def check_memory_budget(config, n_cand_override=None):
 
 
 def probe_memory_actual(config):
-    """
-    [P3] Executa workload representativo (compute_hits_block + covered
-    + where) e reporta pico real medido. Compara com estimativa.
-    """
     check_memory_budget(config)
     rng = np.random.default_rng(0)
     cands = rng.integers(0, 1 << 25, size=config.n_candidatos, dtype=np.uint32)
     draws = rng.integers(0, 1 << 25, size=config.block_size, dtype=np.uint32)
-
     rss_before = get_rss_peak_mb()
 
     def workload():
@@ -258,7 +242,7 @@ def probe_memory_actual(config):
 
 
 # ============================================================
-# [P1] PARSER DE CRITÉRIOS — ordem corrigida
+# CRITÉRIOS — [1] legacy_rules + [2] _try_parse_legacy + [3] prioridade
 # ============================================================
 @dataclass(frozen=True)
 class GroupRule:
@@ -274,6 +258,7 @@ class Criteria:
     excluded: frozenset = frozenset()
     semifixed: frozenset = frozenset()
     group_rules: tuple = ()
+    legacy_rules: tuple = ()       # [1] (mask, limit) pairs
     source: str = None
     format_detected: str = "none"
 
@@ -284,6 +269,7 @@ class Criteria:
             'excluded': sorted(self.excluded),
             'semifixed': sorted(self.semifixed),
             'n_group_rules': len(self.group_rules),
+            'legacy_rules': len(self.legacy_rules),    # [1] contagem
             'group_rules': [
                 {'name': r.name, 'n': len(r.numbers),
                  'min': r.min_int, 'max': r.max_int}
@@ -300,10 +286,7 @@ def _extract_nums(s):
 
 
 def _try_parse_fix_exc(lines):
-    """
-    [P1] CORRIGIDO: SEMI antes de FIXA. 'SEMIFIXAS' contém 'FIXA' como
-    substring, então a checagem precisa ser nessa ordem.
-    """
+    """Ordem corrigida em v1.3: SEMI antes de FIXA."""
     fixed, excluded, semifixed = set(), set(), set()
     found_any = False
     for line in lines:
@@ -375,14 +358,82 @@ def _try_parse_groups(lines):
     return {'group_rules': tuple(rules)}
 
 
+def _try_parse_legacy(lines):
+    """
+    [2] Compatibilidade com jogos_criterios.txt do facilv30.
+
+    16, 17, 18 dezenas → limite 13
+    19 dezenas         → limite 14
+    20 dezenas         → ERRO explícito (decisão pendente; ver docstring)
+
+    DECISÃO PENDENTE — a linha de 20 dezenas era ignorada pelo facilv30.
+    Para ativá-la no futuro, escolha uma das opções abaixo e substitua
+    o `raise ValueError` correspondente:
+
+      Opção A (ignorar, igual facilv30):
+          if len(nums) == 20: continue
+          → produz 79 regras, teste `legacy_criteria_real_file` passa.
+
+      Opção B (limit = 14, igual a 19):
+          if len(nums) == 20: limit = 14; ...
+          → produz 80 regras, ajustar teste para `== 80`.
+
+      Opção C (limit = 15, sem restrição efetiva):
+          if len(nums) == 20: limit = 15; ...
+          → produz 80 regras, ajustar teste para `== 80`.
+    """
+    rules = []
+    for line_no, line in enumerate(lines, 1):
+        parts = line.split()
+        if not all(x.isdigit() for x in parts):
+            continue
+
+        nums = [int(x) for x in parts]
+        if len(nums) not in (16, 17, 18, 19, 20):
+            continue
+
+        if len(set(nums)) != len(nums):
+            raise ValueError(
+                f"Linha {line_no}: dezenas duplicadas no critério legado.")
+        if not all(1 <= x <= 25 for x in nums):
+            raise ValueError(
+                f"Linha {line_no}: dezena fora de 1..25.")
+
+        if len(nums) == 20:
+            raise ValueError(
+                f"Linha {line_no}: critério com 20 dezenas. "
+                f"O formato legado conhecido não define seu limite. "
+                f"Defina a regra (ignorar / 14 / 15) em "
+                f"_try_parse_legacy() antes de utilizá-lo. "
+                f"Dezenas: {sorted(nums)}")
+
+        limit = 14 if len(nums) == 19 else 13
+        rules.append((numbers_to_mask(nums), limit))
+
+    return tuple(rules) if rules else None
+
+
 def parse_criteria_file(path):
+    """
+    [3] Precedência: legacy → mixed → fix_exc → groups.
+    """
     if not path or not os.path.isfile(path):
         return Criteria()
+
     with open(path, 'r', encoding='utf-8', errors='replace') as f:
         lines = [ln.strip() for ln in f
                  if ln.strip() and not ln.strip().startswith('#')]
+
+    legacy = _try_parse_legacy(lines)
+    if legacy:
+        return Criteria(
+            legacy_rules=legacy,
+            source=path,
+            format_detected='legacy')
+
     v1 = _try_parse_fix_exc(lines)
     v2 = _try_parse_groups(lines)
+
     if v1 and v2:
         return Criteria(
             fixed=v1['fixed'], excluded=v1['excluded'],
@@ -397,6 +448,7 @@ def parse_criteria_file(path):
     if v2:
         return Criteria(group_rules=v2['group_rules'],
                         source=path, format_detected='groups')
+
     raise ValueError(f"Formato de critérios não reconhecido em {path}.")
 
 
@@ -412,6 +464,15 @@ def _satisfies_group_rules(mask, rules):
     return True
 
 
+def _satisfies_legacy_rules(mask, rules):
+    """[4] Aplica (mask, limit): intersecção ≤ limit."""
+    for criterion_mask, limit in rules:
+        inter = bin(int(mask) & int(criterion_mask)).count('1')
+        if inter > limit:
+            return False
+    return True
+
+
 def generate_candidates(config, criteria: Criteria, verbose=True):
     rng = np.random.default_rng(config.seed_master)
     n_cand = config.n_candidatos
@@ -423,6 +484,7 @@ def generate_candidates(config, criteria: Criteria, verbose=True):
     excluded = set(criteria.excluded)
     semifixed = set(criteria.semifixed)
     group_rules = criteria.group_rules
+    legacy_rules = criteria.legacy_rules    # [4]
 
     if fixed & excluded:
         raise ValueError(f"FIXAS ∩ EXCLUIR = {sorted(fixed & excluded)}")
@@ -451,6 +513,8 @@ def generate_candidates(config, criteria: Criteria, verbose=True):
         m = numbers_to_mask(picked)
         if group_rules and not _satisfies_group_rules(m, group_rules):
             continue
+        if legacy_rules and not _satisfies_legacy_rules(m, legacy_rules):
+            continue
         masks.add(m)
 
     if len(masks) < n_cand:
@@ -462,7 +526,7 @@ def generate_candidates(config, criteria: Criteria, verbose=True):
         print(f"  [M2] {len(result)} candidatos "
               f"(format={criteria.format_detected}, fix={len(fixed)}, "
               f"exc={len(excluded)}, semi={len(semifixed)}, "
-              f"rules={len(group_rules)})")
+              f"rules={len(group_rules)}, legacy={len(legacy_rules)})")
     return result
 
 
@@ -587,7 +651,7 @@ def build_sparse_coverage_from_draws(cand_masks, draws_array, threshold,
 
 
 # ============================================================
-# GREEDY + LOCAL
+# GREEDY + LOCAL [8] target_size
 # ============================================================
 def greedy_select(cov, n_select, exclude=None):
     exclude = set(exclude or [])
@@ -623,13 +687,19 @@ def _exact_count_check(selected, expected, context=""):
 
 
 def local_search(cov, initial, n_iter, rng, exclude=None, n_restarts=1,
-                 allow_escape=True, verbose=False):
+                 allow_escape=True, verbose=False, target_size=None):
+    """
+    [8] target_size controla o tamanho quando initial está vazia.
+    Se None, usa min(n_cand, 10) (compatível com v1.3).
+    """
     exclude_set = set(exclude or [])
     n_draws = cov.n_draws
     n_cand = cov.n_cand
     k = len(initial)
+
     if k == 0:
-        wallet_init = greedy_select(cov, min(n_cand, 10), exclude=exclude_set)
+        ts = target_size if target_size is not None else min(n_cand, 10)
+        wallet_init = greedy_select(cov, ts, exclude=exclude_set)
         if not wallet_init:
             raise RuntimeError("local_search: carteira vazia e greedy falhou.")
         initial = wallet_init
@@ -716,9 +786,11 @@ def optimize_method(cand_masks, n_draws, config, threshold, verbose=True):
     greedy = greedy_select(cov, config.n_jogos)
     _exact_count_check(greedy, config.n_jogos, f"greedy k≥{threshold}")
     rng = np.random.default_rng(config.seed_master + 2000)
-    wallet = local_search(cov, greedy, config.n_iter_local, rng,
-                          n_restarts=config.n_restarts_local,
-                          allow_escape=True)
+    wallet = local_search(
+        cov, greedy, config.n_iter_local, rng,
+        n_restarts=config.n_restarts_local,
+        allow_escape=True,
+        target_size=config.n_jogos)          # [8]
     _exact_count_check(wallet, config.n_jogos, f"local k≥{threshold}")
     if verbose:
         print(f"  → carteira ≥{threshold}: {len(wallet)} jogos "
@@ -886,11 +958,19 @@ def diversity_metrics(wallet_masks):
 
 
 # ============================================================
-# AVALIAÇÃO
+# AVALIAÇÃO [7] guard carteira vazia
 # ============================================================
 def evaluate_wallet(wallet_masks, n_draws, block_size, seed,
                     thresholds=(11, 12, 13, 14, 15), verbose=False):
     w = np.asarray(wallet_masks, dtype=np.uint32)
+    # [7] guard
+    if len(w) == 0:
+        return {
+            'n_draws': n_draws,
+            'counts_ge': {t: 0 for t in thresholds},
+            'coverage_ge': {t: 0.0 for t in thresholds},
+            'max_hit_hist': {},
+        }
     counts_ge = {t: 0 for t in thresholds}
     max_hit_hist = Counter()
     for block in iter_draws(n_draws, block_size, seed):
@@ -910,7 +990,7 @@ def evaluate_wallet(wallet_masks, n_draws, block_size, seed,
 
 
 # ============================================================
-# BASELINES
+# BASELINES [5] fix baseline_unrestricted
 # ============================================================
 def baseline_universe(cand_masks, n_jogos, n_draws, block_size,
                       seed_eval, seed_pick, thresholds, n_reps=3):
@@ -930,11 +1010,15 @@ def baseline_universe(cand_masks, n_jogos, n_draws, block_size,
 
 def baseline_unrestricted(n_jogos, n_draws, block_size, seed_eval, seed_pick,
                           thresholds, n_reps=3):
+    """[5] FIX: rng.choice(25) → np.arange(1, 26)."""
     results = []
     for rep in range(n_reps):
         rng = np.random.default_rng(seed_pick + rep)
-        wallet_masks = [numbers_to_mask(rng.choice(25, size=15, replace=False))
-                        for _ in range(n_jogos)]
+        wallet_masks = [
+            numbers_to_mask(
+                rng.choice(np.arange(1, 26), size=15, replace=False))
+            for _ in range(n_jogos)
+        ]
         wallet = np.array(wallet_masks, dtype=np.uint32)
         results.append(evaluate_wallet(wallet, n_draws, block_size,
                                        seed_eval, thresholds))
@@ -972,13 +1056,6 @@ def baseline_conditioned_independent(criteria, n_jogos, n_draws, block_size,
 
 
 def test_baseline_uniformity(criteria, n_jogos, n_trials=100, seed=12345):
-    """
-    [P5] Teste básico de uniformidade: gera N carteiras pelo mesmo
-    procedimento de rejection e reporta:
-      - taxa de sucesso
-      - exposição média/desvio por dezena
-      - distribuição de overlap médio entre carteiras
-    """
     wallets = []
     fails = 0
     for i in range(n_trials):
@@ -1010,14 +1087,11 @@ def test_baseline_uniformity(criteria, n_jogos, n_trials=100, seed=12345):
             overlaps.append(inter)
 
     return {
-        'n_trials': n_trials,
-        'n_ok': len(wallets),
-        'n_fail': fails,
+        'n_trials': n_trials, 'n_ok': len(wallets), 'n_fail': fails,
         'success_rate': len(wallets) / n_trials,
         'exposure_mean': float(exp.mean()),
         'exposure_std': float(exp.std()),
-        'exposure_min': int(exp.min()),
-        'exposure_max': int(exp.max()),
+        'exposure_min': int(exp.min()), 'exposure_max': int(exp.max()),
         'overlap_mean': float(np.mean(overlaps)) if overlaps else 0.0,
     }
 
@@ -1079,6 +1153,12 @@ def exhaustive_eval_wallet(wallet_masks, all_draws,
                            thresholds=(11, 12, 13, 14, 15),
                            block_size=500_000):
     w = np.asarray(wallet_masks, dtype=np.uint32)
+    if len(w) == 0:
+        return {
+            'n_draws_total': len(all_draws),
+            'counts_ge': {t: 0 for t in thresholds},
+            'coverage_ge': {t: 0.0 for t in thresholds},
+        }
     counts_ge = {t: 0 for t in thresholds}
     n_total = len(all_draws)
     for start in range(0, n_total, block_size):
@@ -1196,17 +1276,25 @@ def load_historical_csv(path="resultados_lotofacil.csv", verbose=True):
 
 
 # ============================================================
-# [P4] BACKTEST: ESTÁTICO + WF com per_contest + WF com baseline
+# BACKTEST
 # ============================================================
 def historical_eval(wallet_masks, contests, thresholds=(11, 12, 13, 14, 15)):
-    """
-    [P4] Devolve per_contest_max_hits para permitir agregação por concurso
-    (não só por janela).
-    """
     w = np.asarray(wallet_masks, dtype=np.uint32)
     counts_ge = {t: 0 for t in thresholds}
     max_hits_list = []
     per_contest = []
+    if len(w) == 0:
+        for conc, data, mask in contests:
+            max_hits_list.append(0)
+            per_contest.append({'concurso': conc, 'max_hits': 0})
+        n = len(contests)
+        return {
+            'n_contests': n,
+            'counts_ge': {t: 0 for t in thresholds},
+            'coverage_ge': {t: 0.0 for t in thresholds},
+            'max_hits_distribution': {0: n} if n else {},
+            'per_contest_max_hits': per_contest,
+        }
     for conc, data, mask in contests:
         hits = compute_hits_single(mask, w)
         mx = int(hits.max())
@@ -1227,10 +1315,6 @@ def historical_eval(wallet_masks, contests, thresholds=(11, 12, 13, 14, 15)):
 def walk_forward_backtest(config, criteria, contests, wf_step=20,
                           wf_min_train=200, wf_n_cand=500,
                           n_random_baselines=3, verbose=True):
-    """
-    [P4] WALK-FORWARD com baseline aleatório no mesmo protocolo.
-    Métrica principal: cobertura por concurso agregada + std entre janelas.
-    """
     n_contests = len(contests)
     if n_contests < wf_min_train + wf_step:
         if verbose:
@@ -1249,7 +1333,6 @@ def walk_forward_backtest(config, criteria, contests, wf_step=20,
     check_memory_budget(light_cfg, wf_n_cand)
 
     rounds = []
-    # Acumuladores por baseline (lista de per_contest_max_hits)
     baseline_per_contest = {b: [] for b in range(n_random_baselines)}
     method_per_contest = []
 
@@ -1264,7 +1347,8 @@ def walk_forward_backtest(config, criteria, contests, wf_step=20,
         rng = np.random.default_rng(light_cfg.seed_master + t + 1)
         wallet_idx = local_search(
             cov, greedy, light_cfg.n_iter_local, rng,
-            n_restarts=1, allow_escape=False)
+            n_restarts=1, allow_escape=False,
+            target_size=light_cfg.n_jogos)   # [8]
         wallet_masks = cands[wallet_idx]
 
         eval_end = min(t + wf_step, n_contests)
@@ -1281,7 +1365,6 @@ def walk_forward_backtest(config, criteria, contests, wf_step=20,
                              max(1, len(eval_contests))),
         })
 
-        # [P4] Baselines: mesma pool, mesma janela, seed diferente
         for b_idx in range(n_random_baselines):
             rng_b = np.random.default_rng(
                 light_cfg.seed_master + 100_000 * (b_idx + 1) + t)
@@ -1299,7 +1382,6 @@ def walk_forward_backtest(config, criteria, contests, wf_step=20,
     cov12_arr = np.array([r['coverage_12'] for r in rounds])
     total_eval = sum(r['n_eval'] for r in rounds)
 
-    # Método: hit ≥13 por concurso avaliado
     method_hits_13 = [1 if c['max_hits'] >= 13 else 0 for c in method_per_contest]
     method_hits_12 = [1 if c['max_hits'] >= 12 else 0 for c in method_per_contest]
     method_rate_13 = float(np.mean(method_hits_13)) if method_hits_13 else 0.0
@@ -1307,7 +1389,6 @@ def walk_forward_backtest(config, criteria, contests, wf_step=20,
     method_mean_max_hit = float(np.mean([c['max_hits']
                                           for c in method_per_contest])) if method_per_contest else 0.0
 
-    # Baselines: mesma agregação
     baseline_stats = []
     for b_idx in range(n_random_baselines):
         b_hits = baseline_per_contest[b_idx]
@@ -1326,28 +1407,20 @@ def walk_forward_backtest(config, criteria, contests, wf_step=20,
     baseline_mean_max_hit = float(np.mean([b['mean_max_hit'] for b in baseline_stats])) if baseline_stats else 0.0
 
     return {
-        'n_rounds': n_rounds,
-        'total_contests_eval': total_eval,
+        'n_rounds': n_rounds, 'total_contests_eval': total_eval,
         'wf_step': wf_step, 'wf_min_train': wf_min_train,
-        # Método (por janela)
         'avg_coverage_13': float(np.mean(cov13_arr)),
         'std_coverage_13': float(np.std(cov13_arr)),
         'avg_coverage_12': float(np.mean(cov12_arr)),
         'std_coverage_12': float(np.std(cov12_arr)),
-        # Método (agregado por concurso — mais robusto)
-        'method_rate_13': method_rate_13,
-        'method_rate_12': method_rate_12,
+        'method_rate_13': method_rate_13, 'method_rate_12': method_rate_12,
         'method_mean_max_hit': method_mean_max_hit,
-        # Baseline
-        'baseline_rate_13': baseline_rate_13,
-        'baseline_rate_12': baseline_rate_12,
+        'baseline_rate_13': baseline_rate_13, 'baseline_rate_12': baseline_rate_12,
         'baseline_mean_max_hit': baseline_mean_max_hit,
         'baseline_stats': baseline_stats,
-        # Deltas
         'delta_rate_13': method_rate_13 - baseline_rate_13,
         'delta_rate_12': method_rate_12 - baseline_rate_12,
         'delta_mean_max_hit': method_mean_max_hit - baseline_mean_max_hit,
-        # Referência
         'theoretical_13_single_game': P_GE[13],
         'rounds': rounds,
     }
@@ -1534,7 +1607,7 @@ def format_report(state):
 
 
 # ============================================================
-# TESTES (expandido: 25)
+# TESTES (expandido: 26)
 # ============================================================
 def run_tests(verbose=True):
     results = []
@@ -1570,7 +1643,7 @@ def run_tests(verbose=True):
     except Exception as e:
         _record('memory_budget_applied', False, str(e))
 
-    # 3. [P1] Critérios v1: SEMI antes de FIXA
+    # 3. Critérios v1: SEMI antes de FIXA
     try:
         import tempfile
         with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as f:
@@ -1582,12 +1655,11 @@ def run_tests(verbose=True):
               c.fixed == frozenset({5, 10}) and
               c.excluded == frozenset({1, 2}) and
               c.semifixed == frozenset({20, 22}))
-        _record('P1_criteria_fix_exc_semifixed_separate', ok,
-                f"fixed={sorted(c.fixed)}, semi={sorted(c.semifixed)}")
+        _record('P1_criteria_fix_exc_semifixed_separate', ok)
     except Exception as e:
         _record('P1_criteria_fix_exc_semifixed_separate', False, str(e))
 
-    # 3b. [P1] Só SEMIFIXAS (não deve virar FIXAS)
+    # 3b. Só SEMIFIXAS
     try:
         import tempfile
         with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as f:
@@ -1597,12 +1669,11 @@ def run_tests(verbose=True):
         os.unlink(p)
         ok = (c.fixed == frozenset() and
               c.semifixed == frozenset({20, 22}))
-        _record('P1_criteria_semifixed_only', ok,
-                f"fixed={sorted(c.fixed)}, semi={sorted(c.semifixed)}")
+        _record('P1_criteria_semifixed_only', ok)
     except Exception as e:
         _record('P1_criteria_semifixed_only', False, str(e))
 
-    # 4. [P2] Grupos: teste com 8 e 12 AUSENTES das dezenas
+    # 4. Grupos: 8 e 12 ausentes
     try:
         import tempfile
         with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as f:
@@ -1620,12 +1691,11 @@ def run_tests(verbose=True):
               12 not in c.group_rules[0].numbers and
               1 in c.group_rules[0].numbers and
               18 in c.group_rules[0].numbers)
-        _record('P2_criteria_groups_8_12_absent', ok,
-                f"n={len(c.group_rules[0].numbers) if c.group_rules else 0}")
+        _record('P2_criteria_groups_8_12_absent', ok)
     except Exception as e:
         _record('P2_criteria_groups_8_12_absent', False, str(e))
 
-    # 5. Candidatos respeitam critério
+    # 5. Candidatos respeitam critério (fix/exc)
     try:
         cfg = MCConfig(n_candidatos=50, n_jogos=5,
                        n_draws_treino=500, n_draws_validacao=500,
@@ -1640,6 +1710,24 @@ def run_tests(verbose=True):
         _record('candidates_respect_criteria', ok)
     except Exception as e:
         _record('candidates_respect_criteria', False, str(e))
+
+    # 5b. Candidatos respeitam legacy_rules
+    try:
+        cfg = MCConfig(n_candidatos=50, n_jogos=5,
+                       n_draws_treino=100, n_draws_validacao=100,
+                       n_draws_teste=100, block_size=50,
+                       n_iter_local=0, seed_master=1)
+        # Regra: grupo {1..19} com limite 13 (intersecção ≤ 13)
+        crit = Criteria(legacy_rules=(
+            (numbers_to_mask(range(1, 20)), 13),
+        ))
+        cands = generate_candidates(cfg, crit, verbose=False)
+        ok = (len(cands) == 50 and
+              all(bin(int(m) & numbers_to_mask(range(1, 20))).count('1') <= 13
+                  for m in cands))
+        _record('candidates_respect_legacy_rules', ok)
+    except Exception as e:
+        _record('candidates_respect_legacy_rules', False, str(e))
 
     # 6. Draws vetorizados
     try:
@@ -1676,7 +1764,7 @@ def run_tests(verbose=True):
     except Exception as e:
         _record('greedy_monotonic', False, str(e))
 
-    # 9. Local search vazia
+    # 9. Local search vazia (sem target_size)
     try:
         cfg = MCConfig(n_candidatos=50, n_jogos=5, n_draws_treino=500,
                        n_draws_validacao=100, n_draws_teste=100,
@@ -1689,6 +1777,22 @@ def run_tests(verbose=True):
         _record('local_search_empty_ok', len(w) >= 1, f"len={len(w)}")
     except Exception as e:
         _record('local_search_empty_ok', False, str(e))
+
+    # 9b. [8] local_search respeita target_size
+    try:
+        cfg = MCConfig(n_candidatos=100, n_jogos=7, n_draws_treino=500,
+                       n_draws_validacao=100, n_draws_teste=100,
+                       block_size=200, n_iter_local=50, seed_master=13)
+        cands = generate_candidates(cfg, Criteria(), verbose=False)
+        cov = build_sparse_coverage(cands, 500, 12, 200,
+                                    cfg.seed_master + 1000)
+        rng = np.random.default_rng(2)
+        w = local_search(cov, [], 50, rng, n_restarts=1, allow_escape=False,
+                         target_size=7)
+        _record('P8_local_search_respects_target_size', len(w) == 7,
+                f"len={len(w)}")
+    except Exception as e:
+        _record('P8_local_search_respects_target_size', False, str(e))
 
     # 10. Local search exata
     try:
@@ -1716,8 +1820,7 @@ def run_tests(verbose=True):
         ok = (len(h['wallet']) == 5 and
               h['n_cov12'] is not None and h['n_cov13'] is not None and
               h['lift_score'] >= 0)
-        _record('hybrid_lift_score', ok,
-                f"cov12={h['n_cov12']}, cov13={h['n_cov13']}")
+        _record('hybrid_lift_score', ok)
     except Exception as e:
         _record('hybrid_lift_score', False, str(e))
 
@@ -1751,7 +1854,7 @@ def run_tests(verbose=True):
     except Exception as e:
         _record('same_seed_same_wallet', False, str(e))
 
-    # 14. MC vs exaustivo (pequena amostra)
+    # 14. MC vs exaustivo
     try:
         cfg = MCConfig(n_candidatos=20, n_jogos=5, n_draws_treino=100,
                        n_draws_validacao=100, n_draws_teste=100,
@@ -1801,7 +1904,7 @@ def run_tests(verbose=True):
     except Exception as e:
         _record('build_from_draws_works', False, str(e))
 
-    # 17. [P4] WF usa histórico + baseline + per_contest
+    # 17. WF usa histórico + baseline
     try:
         rng = np.random.default_rng(2024)
         hist = [(i + 1, "",
@@ -1820,12 +1923,11 @@ def run_tests(verbose=True):
               'total_contests_eval' in wf and
               wf['total_contests_eval'] > 0)
         _record('P4_walk_forward_with_baseline', ok,
-                f"rounds={wf['n_rounds'] if wf else 0}, "
-                f"delta13={wf['delta_rate_13'] if wf else 0:.4f}")
+                f"rounds={wf['n_rounds'] if wf else 0}")
     except Exception as e:
         _record('P4_walk_forward_with_baseline', False, str(e))
 
-    # 18. [P4] historical_eval tem per_contest
+    # 18. historical_eval per_contest
     try:
         rng = np.random.default_rng(11)
         hist = [(i + 1, "",
@@ -1841,30 +1943,26 @@ def run_tests(verbose=True):
     except Exception as e:
         _record('P4_historical_eval_per_contest', False, str(e))
 
-    # 19. [P5] uniformidade do baseline condicionado
+    # 19. uniformidade do baseline condicionado
     try:
         crit = Criteria(fixed=frozenset({5}))
         u = test_baseline_uniformity(crit, n_jogos=5, n_trials=30, seed=1)
         ok = (u['success_rate'] > 0.9 and
               u['exposure_std'] < u['exposure_mean'] * 0.5)
-        _record('P5_baseline_conditioned_uniform', ok,
-                f"success={u['success_rate']:.2f}, "
-                f"exp_std={u['exposure_std']:.2f}")
+        _record('P5_baseline_conditioned_uniform', ok)
     except Exception as e:
         _record('P5_baseline_conditioned_uniform', False, str(e))
 
-    # 20. [P3] probe_memory_actual funciona
+    # 20. probe memória
     try:
         cfg = MCConfig(n_candidatos=500, n_jogos=5, n_draws_treino=1000,
                        n_draws_validacao=100, n_draws_teste=100,
                        block_size=200, seed_master=1, max_memory_mb=256)
         probe = probe_memory_actual(cfg)
         ok = (probe['tracemalloc_peak_mb'] >= 0 and
-              'estimate_mb' in probe and
-              'within_budget' in probe)
+              'estimate_mb' in probe and 'within_budget' in probe)
         _record('P3_probe_memory_actual', ok,
-                f"peak={probe['tracemalloc_peak_mb']:.2f}MB, "
-                f"est={probe['estimate_mb']:.2f}MB")
+                f"peak={probe['tracemalloc_peak_mb']:.2f}MB")
     except Exception as e:
         _record('P3_probe_memory_actual', False, str(e))
 
@@ -1910,7 +2008,7 @@ def run_tests(verbose=True):
     except Exception as e:
         _record('baseline_conditioned_independent', False, str(e))
 
-    # 24. MC vs exaustivo: várias carteiras (maior rigor)
+    # 24. MC vs exaustivo multi carteiras
     try:
         cfg = MCConfig(n_candidatos=30, n_jogos=5, n_draws_treino=100,
                        n_draws_validacao=100, n_draws_teste=100,
@@ -1930,12 +2028,11 @@ def run_tests(verbose=True):
         max_d12 = max(d[0] for d in diffs)
         max_d13 = max(d[1] for d in diffs)
         _record('mc_vs_exhaustive_multi_wallet',
-                max_d12 < 0.015 and max_d13 < 0.005,
-                f"maxΔ12={max_d12:.4f}, maxΔ13={max_d13:.4f}")
+                max_d12 < 0.015 and max_d13 < 0.005)
     except Exception as e:
         _record('mc_vs_exhaustive_multi_wallet', False, str(e))
 
-    # 25. SEMIFIXAS só deve funcionar também como critério
+    # 25. Semifixas critério aplicado
     try:
         cfg = MCConfig(n_candidatos=50, n_jogos=5, n_draws_treino=100,
                        n_draws_validacao=100, n_draws_teste=100,
@@ -1947,6 +2044,41 @@ def run_tests(verbose=True):
         _record('semifixed_criteria_applied', ok)
     except Exception as e:
         _record('semifixed_criteria_applied', False, str(e))
+
+    # 26. [6] Compatibilidade com arquivo legacy real
+    #      (só passa depois de decidir a linha de 20 dezenas)
+    try:
+        c = parse_criteria_file("jogos_criterios.txt")
+        ok = (
+            c.format_detected == 'legacy'
+            and len(c.legacy_rules) == 79
+            and all(limit in (13, 14) for _, limit in c.legacy_rules)
+        )
+        _record('legacy_criteria_real_file', ok,
+                f"rules={len(c.legacy_rules)}, format={c.format_detected}")
+    except Exception as e:
+        _record('legacy_criteria_real_file', False, str(e))
+
+    # 27. [5] baseline_unrestricted não crasha (bug do choice(25))
+    try:
+        b = baseline_unrestricted(
+            n_jogos=10, n_draws=500, block_size=250,
+            seed_eval=1, seed_pick=2, thresholds=(12, 13), n_reps=1)
+        ok = ('mean_coverage_ge' in b and
+              all(0 <= b['mean_coverage_ge'][t] <= 1.0 for t in (12, 13)))
+        _record('P5_baseline_unrestricted_fixed', ok)
+    except Exception as e:
+        _record('P5_baseline_unrestricted_fixed', False, str(e))
+
+    # 28. [7] evaluate_wallet com carteira vazia
+    try:
+        ev = evaluate_wallet([], 500, 250, seed=1, thresholds=(12, 13))
+        ok = (ev['n_draws'] == 500 and
+              all(ev['coverage_ge'][t] == 0.0 for t in (12, 13)) and
+              ev['max_hit_hist'] == {})
+        _record('P7_evaluate_wallet_empty_safe', ok)
+    except Exception as e:
+        _record('P7_evaluate_wallet_empty_safe', False, str(e))
 
     all_ok = all(r['ok'] for r in results)
     if verbose:
@@ -1960,13 +2092,13 @@ def run_tests(verbose=True):
 def run_menu(state, config, candidates_holder):
     while True:
         print("\n" + "=" * 60)
-        print("     LOTOFÁCIL — LAB MC 13+ (v1.3)")
+        print(f"     LOTOFÁCIL — LAB MC 13+ (v{VERSION})")
         print("=" * 60)
         print("1. Gerar universo de candidatos")
         print("2. Executar MC-12")
         print("3. Executar MC-13")
         print("4. Executar MC HÍBRIDO")
-        print("5. Validar métodos (mesmo seed de validação)")
+        print("5. Validar métodos (mesmo seed)")
         print("6. Avaliação exaustiva")
         print("7. Backtest WF com baseline aleatório")
         print("8. Comparar com baselines")
@@ -2081,8 +2213,7 @@ def run_menu(state, config, candidates_holder):
             ns_in = input("Seeds [5]: ").strip() or "5"
             ns = int(ns_in) if ns_in.isdigit() else 5
             criteria = parse_criteria_file("jogos_criterios.txt")
-            state['multiseed_mc13'] = run_multiseed_mc13(
-                config, criteria, ns)
+            state['multiseed_mc13'] = run_multiseed_mc13(config, criteria, ns)
         elif ch == '11':
             print(format_report(state))
         elif ch == '12':
