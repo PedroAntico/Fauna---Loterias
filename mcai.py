@@ -65,7 +65,7 @@ except ImportError as e:
     print(f"[ERROR] Não foi possível importar facilmc13.py em {_HERE}: {e}")
     sys.exit(1)
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 APP_NAME = "MC12-AI"
 REQUIRED_THRESHOLDS = (12, 13, 14, 15)
 OBJECTIVE_KEYS = ("cov_12", "cov_13", "cov_14", "cov_15")
@@ -3260,6 +3260,21 @@ def _invalidate_downstream(state, new_stage):
         state["ai"].benchmark_results = None
 
 
+def _ensure_menu_coverage(state):
+    """Promove UNIVERSO -> COBERTURA sob demanda para testes individuais."""
+    if not _can_run(state["stage"], Stage.UNIVERSE):
+        raise RuntimeError("Gere o universo primeiro usando a opção [1].")
+    ai = state.get("ai")
+    if ai is None:
+        raise RuntimeError("Universo não inicializado; execute [1].")
+    if ai.coverage_engine is None:
+        ai.build_coverage()
+    if ai.coverage_engine is None:
+        raise RuntimeError("A construção da cobertura não produziu coverage_engine.")
+    state["stage"] = Stage.COVERAGE
+    return ai
+
+
 def run_menu(config):
     state = {"config": config, "ai": None, "active_ws": None,
              "stage": Stage.UNINIT}
@@ -3339,12 +3354,11 @@ def run_menu(config):
                 print(f"  Pool mantida: {ai.pool.size} "
                       f"(reason={info.get('reason')})")
         elif ch in ("4", "5", "6", "7", "8"):
-            if not _can_run(state["stage"], Stage.COVERAGE):
-                print("  [BLOQUEADO] Execute [1].")
+            try:
+                ai = _ensure_menu_coverage(state)
+            except Exception as e:
+                print(f"  [BLOQUEADO] {e}")
                 input("\nENTER..."); continue
-            ai = state["ai"]
-            if ai.coverage_engine is None:
-                ai.build_coverage()
             if not ai.initial_wallets:
                 ai.initialize_wallets()
             ws = state["active_ws"]
