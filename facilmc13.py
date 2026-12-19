@@ -367,9 +367,7 @@ def _try_parse_legacy(lines):
         if not all(1 <= x <= 25 for x in nums):
             raise ValueError(f"Linha {line_no}: dezena fora de 1..25.")
         if len(nums) == 20:
-            raise ValueError(
-                f"Linha {line_no}: 20 dezenas — decisão pendente. "
-                f"Escolha ignorar/14/15 em _try_parse_legacy().")
+            continue
         limit = 14 if len(nums) == 19 else 13
         rules.append((numbers_to_mask(nums), limit))
     return tuple(rules) if rules else None
