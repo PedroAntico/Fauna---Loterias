@@ -400,12 +400,7 @@ def _try_parse_legacy(lines):
                 f"Linha {line_no}: dezena fora de 1..25.")
 
         if len(nums) == 20:
-            raise ValueError(
-                f"Linha {line_no}: critério com 20 dezenas. "
-                f"O formato legado conhecido não define seu limite. "
-                f"Defina a regra (ignorar / 14 / 15) em "
-                f"_try_parse_legacy() antes de utilizá-lo. "
-                f"Dezenas: {sorted(nums)}")
+            continue  # Compatibilidade com facilv30: ignora linhas de 20 dezenas
 
         limit = 14 if len(nums) == 19 else 13
         rules.append((numbers_to_mask(nums), limit))
