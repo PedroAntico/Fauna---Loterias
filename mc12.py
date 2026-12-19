@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — MC12-AI v1.6.2 (integridade matemática)
+LOTOFÁCIL — MC12-AI v1.8.0 (benchmark pareado e integridade matemática)
 ====================================================
 
 CORREÇÕES CRÍTICAS (P0):
@@ -65,7 +65,7 @@ except ImportError as e:
     print(f"[ERROR] Não foi possível importar facilmc13.py em {_HERE}: {e}")
     sys.exit(1)
 
-VERSION = "1.7.0"
+VERSION = "1.8.0"
 APP_NAME = "MC12-AI"
 REQUIRED_THRESHOLDS = (12, 13, 14, 15)
 OBJECTIVE_KEYS = ("cov_12", "cov_13", "cov_14", "cov_15")
@@ -3599,13 +3599,63 @@ def _bootstrap_fold_delta(folds, method_name, baseline_name, threshold,
             'n_folds': n}
 
 
+
+def _bootstrap_hierarchical_paired_delta(per_generator, method_name,
+                                          baseline_name, threshold,
+                                          seed=123, n_boot=5000):
+    """Bootstrap pareado hierárquico: reamostra folds e, dentro deles, concursos.
+
+    Cada carteira é ajustada uma vez por fold; portanto, concursos de um mesmo
+    fold não são tratados como se tivessem carteiras treinadas independentemente.
+    O pareamento preserva exatamente os mesmos concursos para método e baseline.
+    """
+    key = int(threshold)
+    def index_by_fold(name):
+        out = {}
+        for entry in per_generator.get(name, []):
+            if int(entry['threshold']) == key:
+                out[int(entry['fold'])] = np.asarray(entry['binary'], dtype=np.float64)
+        return out
+    aa, bb = index_by_fold(method_name), index_by_fold(baseline_name)
+    fold_ids = sorted(set(aa) & set(bb))
+    fold_data = []
+    for fid in fold_ids:
+        if len(aa[fid]) != len(bb[fid]) or len(aa[fid]) == 0:
+            continue
+        fold_data.append(aa[fid] - bb[fid])
+    if not fold_data:
+        return {'mean': None, 'ci_low': None, 'ci_high': None,
+                'p_boot_le_zero': None, 'n_folds': 0, 'n_contests': 0}
+    all_delta = np.concatenate(fold_data)
+    mean = float(all_delta.mean())
+    rng = np.random.default_rng(seed)
+    n_folds = len(fold_data)
+    boot = np.empty(n_boot, dtype=np.float64)
+    for b in range(n_boot):
+        chosen = rng.integers(0, n_folds, size=n_folds)
+        pieces = []
+        for ix in chosen:
+            d = fold_data[int(ix)]
+            pieces.append(d[rng.integers(0, len(d), size=len(d))])
+        boot[b] = np.concatenate(pieces).mean()
+    return {
+        'mean': mean,
+        'ci_low': float(np.quantile(boot, .025)),
+        'ci_high': float(np.quantile(boot, .975)),
+        'p_boot_le_zero': float(np.mean(boot <= 0.0)),
+        'n_folds': n_folds,
+        'n_contests': int(sum(len(x) for x in fold_data)),
+        'method': 'paired_hierarchical_fold_then_contest_bootstrap'
+    }
+
+
 def run_historical_generator_backtest(
         criteria_path='jogos_criterios.txt',
         historical_csv='resultados_lotofacil.csv',
         n_jogos=10, n_candidates=120, wf_min_train=1500,
         wf_step=250, seed_master=20261219, block_size=500,
         ai_iterations=3, plus_iterations=30, verbose=True,
-        allow_unfiltered=False):
+        allow_unfiltered=False, bootstrap_reps=5000):
     """Leakage-safe expanding-window backtest for MC12, MC12+ and MC12-AI.
 
     Every fold:
@@ -3809,9 +3859,19 @@ def run_historical_generator_backtest(
     for name in ('mc12_plus', 'mc12_ai', 'random_same_universe'):
         paired[name] = {}
         for t in REQUIRED_THRESHOLDS:
-            paired[name][str(t)] = _bootstrap_fold_delta(
+            # Mantém o cluster bootstrap por fold para comparabilidade histórica
+            # e adiciona estimativa pareada hierárquica, mais informativa.
+            fold_ci = _bootstrap_fold_delta(
                 folds, name, 'mc12', t,
                 seed=seed_master + t + len(name))
+            hierarchical_ci = _bootstrap_hierarchical_paired_delta(
+                per_generator, name, 'mc12', t,
+                seed=seed_master + 10000 + t + len(name),
+                n_boot=bootstrap_reps)
+            paired[name][str(t)] = {
+                'fold_cluster': fold_ci,
+                'paired_hierarchical': hierarchical_ci
+            }
 
     report = {
         'version': VERSION, 'backtest_type': 'expanding_window_walk_forward',
@@ -3826,6 +3886,7 @@ def run_historical_generator_backtest(
         'n_folds': len(folds), 'n_eval_contests': n_eval,
         'seed_master': seed_master, 'generators': summary,
         'paired_vs_mc12': paired, 'folds': folds,
+        'uncertainty_method': 'paired hierarchical bootstrap: folds then contests; fold-cluster CI also retained',
         'interpretation': ('Historical walk-forward is retrospective and does not '
                            'change the mathematical probability of an individual ticket.')}
     outdir = os.path.join(_HERE, 'resultados_mc12_ai')
@@ -3861,9 +3922,14 @@ def run_historical_generator_backtest(
         for name, vals in paired.items():
             print(f"{name}:")
             for t in REQUIRED_THRESHOLDS:
-                z = vals[str(t)]
-                print(f"  {t}+: {100*z['mean']:+.3f} pp "
-                      f"[{100*z['ci_low']:+.3f}, {100*z['ci_high']:+.3f}] folds={z['n_folds']}")
+                z = vals[str(t)]['paired_hierarchical']
+                if z['mean'] is None:
+                    print(f"  {t}+: sem dados pareados suficientes")
+                else:
+                    print(f"  {t}+: {100*z['mean']:+.3f} pp "
+                          f"IC95% [{100*z['ci_low']:+.3f}, {100*z['ci_high']:+.3f}] "
+                          f"folds={z['n_folds']} concursos={z['n_contests']} "
+                          f"P(Δ≤0)≈{z['p_boot_le_zero']:.3f}")
         print(f"\n[JSON] {json_path}\n[CSV] {csv_path}")
     return report, json_path, csv_path
 
@@ -3897,6 +3963,8 @@ def main():
     parser.add_argument("--wf-step", type=int, default=250)
     parser.add_argument("--wf-candidates", type=int, default=120)
     parser.add_argument("--wf-ai-iterations", type=int, default=3)
+    parser.add_argument("--wf-bootstrap", type=int, default=5000,
+                        help="Reamostragens bootstrap do benchmark (padrão: 5000)")
     parser.add_argument("--wf-plus-iterations", type=int, default=30)
     parser.add_argument("--unfiltered", action="store_true",
                         help="Permite backtest sem jogos_criterios.txt (exploratório)")
@@ -3928,6 +3996,7 @@ def main():
             ai_iterations=args.wf_ai_iterations,
             plus_iterations=args.wf_plus_iterations,
             allow_unfiltered=args.unfiltered,
+            bootstrap_reps=max(500, args.wf_bootstrap),
             verbose=True)
         return
 
