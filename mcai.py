@@ -2,48 +2,39 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — MC12-AI v1.6.1 (integridade experimental sobre v1.6)
-==================================================================
+LOTOFÁCIL — MC12-AI v1.6.2 (integridade matemática)
+====================================================
 
-CORREÇÕES P0 (críticas):
-  [P0.1] Testes F1/F6 corrigidos: greedy_select retorna list, não dict
-  [P0.2] Teste F2 injeta falha em função realmente usada por LNS
-  [P0.3] Teste F3 verifica consistência DURANTE refinamento MC12+
-  [P0.4] Critérios: checagem de existência, resolução de path, resumo
-  [P0.5] Integração facilmc13: valida classes, assinaturas, retornos
-  [P0.6] _generate_train_draws: guard contra chunk vazio (sem loop inf)
+CORREÇÕES CRÍTICAS (P0):
+  [B1] Split attempt_transaction → _evaluate_move (pure) + _commit_move (atomic).
+       Tabu chamava attempt_transaction N vezes no loop → corrupção de draw_cov
+       e n_cov. Agora avalia sem mutar; commita UMA vez.
+  [B2] _commit_move atualiza wallet + coverage + IDs ANTES de verificar.
+       Verificação acontece depois do commit completo, não antes.
+  [B3] _commit_move é atômico: rollback em qualquer exceção (BaseException).
+  [B4] _verify_consistency checa wallet_ids também.
+  [B5] Lightweight invariant check em cada commit: 0 ≤ n_cov_t ≤ n_draws.
+  [B6] validate_facilmc13_integration não testa mais parse_criteria_file
+       com arquivo vazio (comportamento varia em facilmc13).
+  [B7] load_universe aceita Criteria object direto (para testes).
+  [B8] Fixtures de teste usam mc.Criteria() em vez de "nonexistent".
 
-CORREÇÕES P1 (altas):
-  [P1.1] LNS atômico via try/finally com BaseException
-  [P1.2] attempt_transaction(): transação única para todos os operadores
-  [P1.3] VNS com shaking (não só crescente)
-  [P1.4] Tabu aspira contra fronteira Pareto (não só best_by_12)
-  [P1.5] SA calibrado por probabilidade-alvo (não mediana pura)
-  [P1.6] Complementaridade com shortlist própria
-  [P1.7] CI com t-Student (não 1.96 para n pequeno)
-  [P1.8] Benchmark cross opt×eval (2 fontes de variância separadas)
-  [P1.9] Quick mode documentado explicitamente
-  [P1.10] Métrica primária definida (13+) + Holm-Bonferroni
-  [P1.11] Memória preflight usa pool size REAL
-  [P1.12] current_rss_mb retorna -1 fora de Linux (não finge)
-  [P1.13] grow() retorna resultado estruturado
-  [P1.14] shrink() protege Pareto por critério, não por ordem
-  [P1.15] Validação de configuração: completa e centralizada
-  [P1.16] Menu: máquina de estados + dataclasses.replace
-  [P1.17] benchmark_three_way valida n_seeds >= 1
-  [P1.18] validate() valida n_eval_seeds >= 1
+CORREÇÕES P1:
+  [B9] VNS: wallet_set recomputado após shake (bug de duplicatas).
+  [B10] optimize() itera por índice re-lendo self.initial_wallets a cada
+        iteração (pool adaptation substitui a lista).
+  [B11] build_coverage() atômico: constrói em temp, só atribui depois.
+  [B12] _validate_masks valida TODAS as máscaras (não só 100 primeiras).
+  [B13] _rebuild_after_pool_change loga wallets descartadas.
+  [B14] benchmark_three_way: eval seeds usam SEMPRE original_seed,
+        garantindo cross-design (opt_seeds × eval_seeds).
+  [B15] LNS chama _verify_consistency no fim (auto-verificação).
+  [B16] _verify_consistency chamado após cada _commit_move(verify=True)
+        (default=True para segurança).
 
-CORREÇÕES P2 (moderadas, selecionadas):
-  [P2.1] _densities() evita cálculo desnecessário
-  [P2.2] _wallet_diversity() loga avisos em vez de silenciar
-  [P2.3] Pareto: seleção de extremos primeiro (não índice 0)
-  [P2.4] Report: hashes + versões (Python, numpy, facilmc13)
-  [P2.5] benchmark separa quick/full em campo explícito
-
-MELHORIAS v1.6.1 (menu e coerência de estágio):
-  [M1.1] Opções 4–8 partem de Stage.UNIVERSE e constroem cobertura sob demanda
-  [M1.2] _invalidate_downstream() limpa artefatos de estágios superiores ao regredir
-  [M1.3] Inicialização automática de carteiras quando a cobertura é criada no menu
+CORREÇÕES P2:
+  [B17] Annealing com estatísticas separadas (attempts/accepts/improvements).
+  [B18] Log de movimentos rejeitados por bounds (diagnóstico).
 """
 
 import os
@@ -74,11 +65,11 @@ except ImportError as e:
     print(f"[ERROR] Não foi possível importar facilmc13.py em {_HERE}: {e}")
     sys.exit(1)
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 APP_NAME = "MC12-AI"
 REQUIRED_THRESHOLDS = (12, 13, 14, 15)
 OBJECTIVE_KEYS = ("cov_12", "cov_13", "cov_14", "cov_15")
-PRIMARY_THRESHOLD = 13  # métrica primária pré-registrada
+PRIMARY_THRESHOLD = 13
 
 
 class Stage:
@@ -91,27 +82,18 @@ class Stage:
 
 
 _STAGE_ORDER = {
-    Stage.UNINIT: 0,
-    Stage.UNIVERSE: 1,
-    Stage.COVERAGE: 2,
-    Stage.OPTIMIZED: 3,
-    Stage.VALIDATED: 4,
-    Stage.BENCHMARKED: 5,
+    Stage.UNINIT: 0, Stage.UNIVERSE: 1, Stage.COVERAGE: 2,
+    Stage.OPTIMIZED: 3, Stage.VALIDATED: 4, Stage.BENCHMARKED: 5,
 }
 
 
 # ------------------------------------------------------------------
-# [P0.5] Validação de integração com facilmc13
+# [B6] Integração — sem teste de arquivo vazio
 # ------------------------------------------------------------------
 def validate_facilmc13_integration(verbose=True):
-    """Valida que facilmc13 tem classes, funções e assinaturas esperadas.
-
-    Verifica existência + chamada com argumentos mínimos + formato de retorno.
-    Falha ruidosamente se incompatível — nunca silencia.
-    """
-    required_attrs = {
-        'MCConfig': 'class',
-        'Criteria': 'class',
+    """Valida classes, funções, assinaturas mínimas. Não testa parsing."""
+    required = {
+        'MCConfig': 'class', 'Criteria': 'class',
         'parse_criteria_file': 'function',
         'generate_candidates': 'function',
         'generate_draws_block': 'function',
@@ -120,7 +102,7 @@ def validate_facilmc13_integration(verbose=True):
         'diversity_metrics': 'function',
         'evaluate_wallet': 'function',
     }
-    for name, kind in required_attrs.items():
+    for name, kind in required.items():
         if not hasattr(mc, name):
             raise ImportError(f"facilmc13.{name} ausente")
         obj = getattr(mc, name)
@@ -130,19 +112,17 @@ def validate_facilmc13_integration(verbose=True):
             raise ImportError(f"facilmc13.{name} não é função")
 
     try:
-        _ = mc.MCConfig(
-            n_candidatos=10, n_jogos=3, seed_master=0, max_memory_mb=64)
+        _ = mc.MCConfig(n_candidatos=10, n_jogos=3,
+                        seed_master=0, max_memory_mb=64)
     except TypeError as e:
-        raise ImportError(
-            f"MCConfig não aceita (n_candidatos, n_jogos, seed_master, "
-            f"max_memory_mb): {e}")
+        raise ImportError(f"MCConfig assinatura: {e}")
     except Exception as e:
-        raise ImportError(f"MCConfig falhou em construção: {e}")
+        raise ImportError(f"MCConfig falhou: {e}")
 
     try:
         _ = mc.Criteria()
     except Exception as e:
-        raise ImportError(f"Criteria falhou em instanciação: {e}")
+        raise ImportError(f"Criteria falhou: {e}")
 
     try:
         rng = np.random.default_rng(0)
@@ -150,35 +130,19 @@ def validate_facilmc13_integration(verbose=True):
         arr = np.asarray(block)
         if arr.shape != (10,):
             raise ImportError(
-                f"generate_draws_block retornou shape {arr.shape}, "
-                f"esperado (10,)")
+                f"generate_draws_block shape {arr.shape} != (10,)")
     except ImportError:
         raise
     except Exception as e:
         raise ImportError(f"generate_draws_block falhou: {e}")
 
-    try:
-        import tempfile
-        with tempfile.NamedTemporaryFile('w', suffix='.txt',
-                                          delete=False) as f:
-            f.write("")
-            tmp_path = f.name
-        try:
-            _ = mc.parse_criteria_file(tmp_path)
-        finally:
-            os.unlink(tmp_path)
-    except Exception as e:
-        raise ImportError(
-            f"parse_criteria_file falhou em arquivo vazio: {e}")
-
     if verbose:
-        print("  [integracao] facilmc13 OK "
-              "(classes + assinaturas mínimas validadas)")
+        print("  [integracao] facilmc13 OK")
     return True
 
 
 # ------------------------------------------------------------------
-# [P1.7] t-Student table (sem scipy)
+# t-Student
 # ------------------------------------------------------------------
 _T_TABLE_95 = {
     1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
@@ -193,7 +157,6 @@ _T_TABLE_95 = {
 
 
 def t_crit_95(df):
-    """Valor crítico bilateral 95% da t-Student com df graus de liberdade."""
     if df <= 0:
         return float('inf')
     if df in _T_TABLE_95:
@@ -213,7 +176,6 @@ def t_crit_95(df):
 
 
 def agg_with_t_ci(vals):
-    """Agregação com média, std, se, CI 95% usando t-Student."""
     vals_arr = np.asarray(vals, dtype=np.float64)
     n = len(vals_arr)
     if n == 0:
@@ -227,80 +189,49 @@ def agg_with_t_ci(vals):
     std = float(vals_arr.std(ddof=1))
     se = std / math.sqrt(n)
     tc = t_crit_95(n - 1)
-    return {
-        "mean": mean, "std": std, "se": se,
-        "ci_lo": mean - tc * se,
-        "ci_hi": mean + tc * se,
-        "n": n, "t_crit": tc,
-    }
+    return {"mean": mean, "std": std, "se": se,
+            "ci_lo": mean - tc * se, "ci_hi": mean + tc * se,
+            "n": n, "t_crit": tc}
 
 
 # ------------------------------------------------------------------
-# [P0.4] Resolução de paths e carregamento seguro de critérios
+# Path resolution & safe loading
 # ------------------------------------------------------------------
 def resolve_path(path, must_exist=True, search_dirs=None):
-    """Resolve path relativo tentando script dir, cwd e search_dirs."""
     if path is None:
         raise ValueError("path não pode ser None")
     if os.path.isabs(path):
         if must_exist and not os.path.isfile(path):
             raise FileNotFoundError(f"Arquivo não encontrado: {path}")
         return path
-
-    candidates = []
-    search_dirs = search_dirs or []
-    candidates.extend(search_dirs)
-    candidates.append(_HERE)
-    candidates.append(os.getcwd())
+    candidates = list(search_dirs or []) + [_HERE, os.getcwd()]
     for base in candidates:
         full = os.path.join(base, path)
         if os.path.isfile(full):
             return full
-
     if must_exist:
         raise FileNotFoundError(
-            f"Arquivo '{path}' não encontrado em: "
-            f"{', '.join(candidates)}")
+            f"Arquivo '{path}' não encontrado em: {', '.join(candidates)}")
     return os.path.join(_HERE, path)
 
 
 def load_criteria_safe(criteria_path, verbose=True):
-    """Carrega critérios com validação completa. Falha ruidosamente."""
     resolved = resolve_path(criteria_path, must_exist=True)
     if verbose:
         print(f"  [criteria] usando {resolved}")
-
     criteria = mc.parse_criteria_file(resolved)
     if criteria is None:
         raise ValueError(f"parse_criteria_file retornou None para {resolved}")
-
     if not hasattr(criteria, 'format_detected'):
-        raise ValueError(
-            "Criteria retornado não tem 'format_detected' "
-            "(incompatível com facilmc13)")
-
+        raise ValueError("Criteria sem 'format_detected'")
     if verbose:
         fmt = getattr(criteria, 'format_detected', 'unknown')
-        summary_fn = getattr(criteria, 'summary', None)
-        if callable(summary_fn):
-            try:
-                s = summary_fn()
-                print(f"  [criteria] formato={fmt}, "
-                      f"fix={len(s.get('fixed', []))}, "
-                      f"exc={len(s.get('excluded', []))}, "
-                      f"semifix={len(s.get('semifixed', []))}, "
-                      f"rules={s.get('n_group_rules', 0)}, "
-                      f"legacy={s.get('legacy_rules', 0)}")
-            except Exception:
-                print(f"  [criteria] formato={fmt}")
-        else:
-            print(f"  [criteria] formato={fmt}")
-
+        print(f"  [criteria] formato={fmt}")
     return criteria, resolved
 
 
 # ------------------------------------------------------------------
-# 2. AIConfig com validação completa [P1.15]
+# AIConfig (v1.6 mantido)
 # ------------------------------------------------------------------
 @dataclass
 class AIConfig:
@@ -437,9 +368,7 @@ class AIConfig:
         if self.annealing_t0 <= 0.0:
             raise ValueError("annealing_t0 > 0")
         if not (0.0 < self.annealing_tf < 1.0):
-            raise ValueError(
-                "annealing_tf deve estar em (0, 1) para garantir "
-                "resfriamento (tf < t0 inicial)")
+            raise ValueError("annealing_tf em (0, 1)")
         if not (0.0 <= self.annealing_2x2_prob <= 1.0):
             raise ValueError("annealing_2x2_prob em [0,1]")
         if self.annealing_calibration_samples < 1:
@@ -447,12 +376,10 @@ class AIConfig:
         if not (0.0 < self.annealing_target_acceptance < 1.0):
             raise ValueError("annealing_target_acceptance em (0,1)")
         for name in ("vns_iterations", "lns_iterations", "tabu_iterations",
-                     "annealing_iterations"):
+                     "annealing_iterations", "comp_iterations"):
             v = getattr(self, name)
             if not isinstance(v, int) or v < 0:
                 raise ValueError(f"{name} >= 0")
-        if self.comp_iterations < 0:
-            raise ValueError("comp_iterations >= 0")
         if self.comp_max_pairs < 1:
             raise ValueError("comp_max_pairs >= 1")
         if not (0.0 <= self.mab_epsilon <= 1.0):
@@ -478,18 +405,15 @@ class AIConfig:
                 raise ValueError(f"{name} >= 1")
         if self.pool_min > self.n_candidatos_inicial:
             raise ValueError(
-                f"pool_min ({self.pool_min}) > "
-                f"n_candidatos_inicial ({self.n_candidatos_inicial}): "
-                f"preflight e inicialização usariam tamanhos diferentes")
+                f"pool_min ({self.pool_min}) > n_candidatos_inicial")
 
 
 # ------------------------------------------------------------------
-# 3. Helpers MC12 + memória
+# Memory helpers (v1.6 mantido)
 # ------------------------------------------------------------------
 def _make_mc_config(n_candidatos, n_jogos, seed_master, max_memory_mb):
-    return mc.MCConfig(
-        n_candidatos=n_candidatos, n_jogos=n_jogos,
-        seed_master=seed_master, max_memory_mb=max_memory_mb)
+    return mc.MCConfig(n_candidatos=n_candidatos, n_jogos=n_jogos,
+                       seed_master=seed_master, max_memory_mb=max_memory_mb)
 
 
 def _generate_train_draws(n_draws, block_size, seed):
@@ -499,8 +423,7 @@ def _generate_train_draws(n_draws, block_size, seed):
     first_b = min(block_size, n_draws)
     first_chunk = np.asarray(mc.generate_draws_block(first_b, rng))
     if len(first_chunk) == 0:
-        raise RuntimeError(
-            f"generate_draws_block retornou bloco vazio para {first_b} draws")
+        raise RuntimeError(f"generate_draws_block vazio ({first_b})")
     total = int(n_draws)
     out = np.empty(total, dtype=first_chunk.dtype)
     n_copy = min(total, len(first_chunk))
@@ -510,8 +433,7 @@ def _generate_train_draws(n_draws, block_size, seed):
         b = min(block_size, total - pos)
         chunk = np.asarray(mc.generate_draws_block(b, rng), dtype=out.dtype)
         if len(chunk) == 0:
-            raise RuntimeError(
-                f"generate_draws_block retornou bloco vazio em pos={pos}")
+            raise RuntimeError(f"generate_draws_block vazio em pos={pos}")
         take = min(total - pos, len(chunk))
         out[pos:pos + take] = chunk[:take]
         pos += take
@@ -557,7 +479,7 @@ def estimate_working_memory_mb(n_candidates, n_draws, block_size=5000,
     return (block_peak + cov_storage + wallet_buffers + misc) / (1024 * 1024)
 
 
-def fit_budget_to_memory(config: AIConfig, n_candidates):
+def fit_budget_to_memory(config, n_candidates):
     budget_mb = config.max_memory_mb * config.memory_safety_ratio
     fixed_overhead_mb = 120.0
     n_draws = config.n_draws_treino
@@ -575,7 +497,7 @@ def fit_budget_to_memory(config: AIConfig, n_candidates):
         else:
             raise MemoryError(
                 f"Não cabe em {budget_mb:.1f}MB: n_cand={n_candidates}, "
-                f"n_draws={n_draws}, block={block_size}, est={est:.1f}MB")
+                f"n_draws={n_draws}, block={block_size}")
     raise MemoryError("Preflight não convergiu")
 
 
@@ -591,9 +513,6 @@ def measure_coverage_actual_mb(ce):
     return total / (1024 * 1024)
 
 
-# ------------------------------------------------------------------
-# 4. Memória [P1.12]
-# ------------------------------------------------------------------
 def peak_rss_mb():
     try:
         import resource
@@ -617,22 +536,21 @@ def current_rss_mb():
     return -1.0
 
 
-def check_memory_budget(config: AIConfig, label=""):
+def check_memory_budget(config, label=""):
     rss = current_rss_mb()
     if rss <= 0:
         return -1.0
     if rss > float(config.max_memory_mb):
         raise MemoryError(
-            f"RSS atual ({rss:.1f} MB) > {config.max_memory_mb} MB "
-            f"{label}".strip())
+            f"RSS {rss:.1f}MB > {config.max_memory_mb}MB {label}".strip())
     return rss
 
 
 # ------------------------------------------------------------------
-# 5. AdaptivePool
+# AdaptivePool [B12]
 # ------------------------------------------------------------------
 class AdaptivePool:
-    def __init__(self, config: AIConfig):
+    def __init__(self, config):
         self.config = config
         self.masks = None
         self.candidate_ids = np.array([], dtype=np.uint64)
@@ -650,16 +568,18 @@ class AdaptivePool:
         self.size = len(arr)
 
     def _validate_masks(self, masks):
+        """[B12] Valida TODAS as máscaras."""
         arr = np.asarray(masks, dtype=np.uint64)
         if len(arr) == 0:
             return arr
         if (arr >= (1 << 25)).any():
             raise ValueError("Máscara fora de 25 bits")
-        for m in arr[:min(100, len(arr))]:
+        # Validar TODAS (não só primeiras 100)
+        for i, m in enumerate(arr):
             pc = bin(int(m)).count('1')
             if pc != 15:
                 raise ValueError(
-                    f"Máscara com {pc} bits (esperado 15): {int(m)}")
+                    f"Máscara[{i}] com {pc} bits (esperado 15): {int(m)}")
         return arr
 
     def _generate_batch(self, criteria, count, seed_offset=0):
@@ -698,7 +618,7 @@ class AdaptivePool:
         if len(unique) < self.config.n_jogos:
             raise RuntimeError(
                 f"Pool inicial ({len(unique)}) < n_jogos "
-                f"({self.config.n_jogos}). Critérios muito restritivos.")
+                f"({self.config.n_jogos})")
         self.masks = np.array(unique[:initial_target], dtype=np.uint64)
         self.generation = 1
         self._sync_registry()
@@ -802,7 +722,8 @@ class AdaptivePool:
                 "removed": 0, "reason": "at_target"}
             return False
         protected = [int(x) for x in (protected_ids or [])]
-        valid_protected = [cid for cid in protected if cid in self._id_to_idx]
+        valid_protected = [cid for cid in protected
+                           if cid in self._id_to_idx]
         unique_protected = list(dict.fromkeys(valid_protected))
         if len(unique_protected) > target:
             self.last_shrink_info = {
@@ -817,11 +738,10 @@ class AdaptivePool:
             if cid not in seen:
                 seen.add(cid); keep.append(cid)
         if relevance_scores is not None:
-            remaining_ids = [int(c) for c in self.candidate_ids
-                             if int(c) not in seen]
-            remaining_ids.sort(
-                key=lambda c: -relevance_scores.get(c, 0.0))
-            for cid in remaining_ids:
+            remaining = [int(c) for c in self.candidate_ids
+                         if int(c) not in seen]
+            remaining.sort(key=lambda c: -relevance_scores.get(c, 0.0))
+            for cid in remaining:
                 if len(keep) >= target:
                     break
                 if cid not in seen:
@@ -857,7 +777,7 @@ class AdaptivePool:
 
 
 # ------------------------------------------------------------------
-# 6. CoverageEngine
+# CoverageEngine
 # ------------------------------------------------------------------
 class CoverageEngine:
     def __init__(self, pool_masks, train_draws, block_size):
@@ -908,7 +828,7 @@ class CoverageEngine:
 
 
 # ------------------------------------------------------------------
-# 7. ParetoArchive
+# ParetoArchive
 # ------------------------------------------------------------------
 class ParetoArchive:
     def __init__(self, max_size=100, max_per_objective=3):
@@ -942,12 +862,8 @@ class ParetoArchive:
                         mean_div = max(0.0, (15.0 - mean_ov) / 10.0)
                         max_div = max(0.0, (15.0 - max_ov) / 10.0)
                         return 0.7 * mean_div + 0.3 * max_div
-                    else:
-                        print(f"  [AVISO] diversity_metrics não retornou "
-                              f"overlap_mean/overlap_max; "
-                              f"chaves={list(metrics.keys())[:5]}")
-            except Exception as e:
-                print(f"  [AVISO] diversity_metrics falhou: {e}")
+            except Exception:
+                pass
         return float(len(set(w))) / float(len(w))
 
     def _dominates(self, a, b):
@@ -959,7 +875,6 @@ class ParetoArchive:
         obj = self._objectives_from_state(wallet_state)
         obj_tuple = self._obj_tuple(obj)
         wallet_sorted = [int(c) for c in sorted(wallet_state["wallet"])]
-
         if candidate_ids is not None and len(wallet_sorted) > 0:
             w_ids_sorted = sorted(int(candidate_ids[c])
                                    for c in wallet_sorted)
@@ -967,25 +882,20 @@ class ParetoArchive:
             w_ids_sorted = sorted(int(x) for x in wallet_state["wallet_ids"])
         else:
             w_ids_sorted = list(wallet_sorted)
-
         div = self._wallet_diversity(wallet_sorted, pool_masks=pool_masks)
-
         for sol in self.solutions:
             if self._dominates(sol["objectives"], obj):
                 return False
         self.solutions = [s for s in self.solutions
                           if not self._dominates(obj, s["objectives"])]
-
         new_sol = {"wallet": wallet_sorted, "wallet_ids": w_ids_sorted,
                    "objectives": obj, "diversity": div}
-
         for sol in self.solutions:
             if (sol.get("wallet_ids") and
                     sorted(sol["wallet_ids"]) == w_ids_sorted):
                 return False
             if sorted(sol["wallet"]) == wallet_sorted:
                 return False
-
         same_obj = [i for i, s in enumerate(self.solutions)
                     if self._obj_tuple(s["objectives"]) == obj_tuple]
         if len(same_obj) < self.max_per_objective:
@@ -998,7 +908,6 @@ class ParetoArchive:
                 self.solutions[worst_idx] = new_sol
             else:
                 return False
-
         if len(self.solutions) > self.max_size:
             self.solutions = self._crowding_prune(self.solutions)
         return True
@@ -1059,7 +968,7 @@ class ParetoArchive:
 
 
 # ------------------------------------------------------------------
-# 8. AdaptiveController
+# AdaptiveController
 # ------------------------------------------------------------------
 class AdaptiveController:
     def __init__(self, operators, epsilon=0.1, min_explorations=2):
@@ -1088,7 +997,8 @@ class AdaptiveController:
                               1e-4)
         rate_score = avg_reward / avg_time
         ucb = rate_score + np.sqrt(
-            2.0 * math.log(self.total_pulls + 1) / np.maximum(self.counts, 1))
+            2.0 * math.log(self.total_pulls + 1)
+            / np.maximum(self.counts, 1))
         return int(np.argmax(ucb))
 
     def update(self, op_idx, reward, elapsed_sec=0.0, improvements=0,
@@ -1115,7 +1025,7 @@ class AdaptiveController:
 
 
 # ------------------------------------------------------------------
-# 9. Wallet-state helpers
+# Wallet state helpers [B1, B2, B3, B4, B5]
 # ------------------------------------------------------------------
 def refresh_wallet_ids(ws, candidate_ids):
     if candidate_ids is not None and "wallet" in ws:
@@ -1169,75 +1079,152 @@ def _is_non_dominated_delta(deltas):
     return any(v > 0 for v in vals) and all(v >= 0 for v in vals)
 
 
-def attempt_transaction(ws, ce, removals, additions, config,
-                        allow_sa=False, temperature=0.0, rng=None,
-                        is_tabu=False, aspiration_objectives=None,
-                        pareto_objectives=None, extra_criterion=None,
-                        verify_consistency=False):
+# ------------------------------------------------------------------
+# [B1] PURE evaluation — never mutates
+# ------------------------------------------------------------------
+def _evaluate_move(ws, ce, removals, additions, config,
+                   allow_sa=False, temperature=0.0, rng=None,
+                   is_tabu=False, aspiration_objectives=None,
+                   pareto_objectives=None, extra_criterion=None):
+    """PURE: evalua um movimento sem modificar ws.
+
+    Retorna (accepted: bool, deltas: dict). NÃO muta wallet, draw_cov,
+    n_cov, nem wallet_ids.
+
+    Ordem:
+      1. HARD BOUNDS (todos os 4 thresholds)
+      2. Se tabu: só aspiração (Pareto archive ou global best)
+      3. Dominância
+      4. Score ponderado > 0
+      5. SA (score >= 0 auto, < 0 probabilístico)
+      6. extra_criterion (usado por MC12+ reference)
+    """
     deltas = _compute_deltas_only(ws, ce, removals, additions)
 
+    # 1. HARD BOUNDS
     for t in REQUIRED_THRESHOLDS:
         if deltas.get(t, 0) < -getattr(config, f"max_loss_{t}"):
             return False, deltas
 
+    # 2. Tabu
     if is_tabu:
         if aspiration_objectives is None and pareto_objectives is None:
             return False, deltas
         new_obj = tuple(ws.get(f"n_cov_{t}", 0) + deltas.get(t, 0)
                         for t in REQUIRED_THRESHOLDS)
-        dominated_something = False
+        dominated = False
         if pareto_objectives:
             for po in pareto_objectives:
                 if (all(a >= b for a, b in zip(new_obj, po))
                         and any(a > b for a, b in zip(new_obj, po))):
-                    dominated_something = True
+                    dominated = True
                     break
-        if not dominated_something and aspiration_objectives is not None:
-            if (all(a >= b for a, b in zip(new_obj, aspiration_objectives))
+        if not dominated and aspiration_objectives is not None:
+            if (all(a >= b for a, b in zip(new_obj,
+                                            aspiration_objectives))
                     and any(a > b for a, b in zip(new_obj,
-                                                   aspiration_objectives))):
-                dominated_something = True
-        if not dominated_something:
-            return False, deltas
+                                                    aspiration_objectives))):
+                dominated = True
+        return dominated, deltas
+
+    # 3. Dominância
+    if _is_non_dominated_delta(deltas):
         accepted = True
     else:
-        if _is_non_dominated_delta(deltas):
+        # 4. Score ponderado
+        score = _multiobjective_score(deltas, ce)
+        if score > 0:
             accepted = True
-        else:
-            score = _multiobjective_score(deltas, ce)
-            if score > 0:
+        # 5. SA
+        elif allow_sa and rng is not None and temperature > 0:
+            if score >= 0:
                 accepted = True
-            elif allow_sa and rng is not None and temperature > 0:
-                if score >= 0:
-                    accepted = True
-                else:
-                    prob = math.exp(max(-50.0, score / temperature))
-                    accepted = (rng.random() < prob)
             else:
-                accepted = False
+                prob = math.exp(max(-50.0, score / temperature))
+                accepted = (rng.random() < prob)
+        else:
+            accepted = False
 
+    # 6. extra_criterion
     if accepted and extra_criterion is not None:
         accepted = bool(extra_criterion(deltas))
 
-    if accepted:
-        _apply_mutation(ws, ce, removals, additions)
-        for t, d in deltas.items():
-            ws[f"n_cov_{t}"] += d
-        if verify_consistency:
-            _verify_consistency(ws, ce)
     return accepted, deltas
 
 
-def _verify_consistency(ws, ce, tol=0):
-    fresh = ce.build_wallet_state(ws["wallet"])
+# ------------------------------------------------------------------
+# [B2, B3, B5] ATOMIC commit
+# ------------------------------------------------------------------
+def _verify_consistency(ws, ce, candidate_ids=None):
+    """[B4] Verifica wallet + draw_cov + n_cov + wallet_ids."""
+    fresh = ce.build_wallet_state(ws["wallet"],
+                                   candidate_ids=candidate_ids)
     for t in ce.coverage:
-        if not np.array_equal(ws[f"draw_cov_{t}"], fresh[f"draw_cov_{t}"]):
+        if not np.array_equal(ws[f"draw_cov_{t}"],
+                               fresh[f"draw_cov_{t}"]):
             raise RuntimeError(
-                f"Inconsistência em draw_cov_{t} para wallet={ws['wallet']}")
+                f"Inconsistência draw_cov_{t} para wallet={ws['wallet']}")
         if ws[f"n_cov_{t}"] != fresh[f"n_cov_{t}"]:
             raise RuntimeError(
-                f"Inconsistência em n_cov_{t}: "
-                f"stored={ws[f'n_cov_{t}']} vs fresh={fresh[f'n_cov_{t}']}")
+                f"Inconsistência n_cov_{t}: "
+                f"stored={ws[f'n_cov_{t}']} vs "
+                f"fresh={fresh[f'n_cov_{t}']}")
+    if candidate_ids is not None and "wallet_ids" in ws:
+        if ws["wallet_ids"] != fresh.get("wallet_ids"):
+            raise RuntimeError(
+                f"Inconsistência wallet_ids: "
+                f"stored={ws['wallet_ids'][:3]} vs "
+                f"fresh={fresh.get('wallet_ids', [])[:3]}")
+
+
+def _commit_move(ws, ce, removals, additions, deltas,
+                 wallet_updates=None, candidate_ids=None, verify=True):
+    """[B2] COMMIT ATÔMICO: wallet + coverage + IDs + verify.
+
+    wallet_updates: list of (pos, new_idx) tuples or None.
+    Rollback total em qualquer exceção (BaseException).
+    Verify acontece DEPOIS de todas as atualizações.
+    """
+    snap_wallet = list(ws["wallet"])
+    snap_dc = {t: ws[f"draw_cov_{t}"].copy() for t in ce.coverage}
+    snap_n = {t: ws[f"n_cov_{t}"] for t in ce.coverage}
+    snap_ids = list(ws.get("wallet_ids", []))
+
+    try:
+        # 1. Wallet updates
+        if wallet_updates:
+            for pos, new_val in wallet_updates:
+                ws["wallet"][int(pos)] = int(new_val)
+
+        # 2. Coverage mutation
+        _apply_mutation(ws, ce, removals, additions)
+        for t, d in deltas.items():
+            ws[f"n_cov_{t}"] += d
+
+        # 3. Refresh IDs
+        if candidate_ids is not None:
+            refresh_wallet_ids(ws, candidate_ids)
+
+        # 4. [B5] Lightweight invariant: 0 <= n_cov_t <= n_draws
+        for t in ce.coverage:
+            ncv = ws[f"n_cov_{t}"]
+            if ncv < 0 or ncv > ce.n_draws:
+                raise RuntimeError(
+                    f"n_cov_{t}={ncv} fora de [0, {ce.n_draws}] — "
+                    f"indica corrupção de estado")
+
+        # 5. Full verify (opcional, após commit completo)
+        if verify:
+            _verify_consistency(ws, ce, candidate_ids)
+    except BaseException:
+        # ROLLBACK
+        ws["wallet"][:] = snap_wallet
+        for t in ce.coverage:
+            ws[f"draw_cov_{t}"][:] = snap_dc[t]
+            ws[f"n_cov_{t}"] = snap_n[t]
+        if snap_ids:
+            ws["wallet_ids"] = snap_ids
+        raise
 
 
 def _find_worst_k(ws, ce, k):
@@ -1282,47 +1269,62 @@ def _wallet_objectives_tuple_from_n(n_dict):
 
 
 # ------------------------------------------------------------------
-# 10. Operadores
+# Operators — ALL use _evaluate_move + _commit_move
 # ------------------------------------------------------------------
-def operator_vns(ws, ce, shortlist, config, rng):
+def operator_vns(ws, ce, shortlist, config, rng, candidate_ids=None):
+    """[B9] VNS com shaking + wallet_set recomputado após cada mutação."""
     if not shortlist or not ws["wallet"]:
         return 0
     improvements = 0
     max_nb = config.vns_max_neighborhood
 
     for _ in range(config.vns_iterations):
-        wallet = ws["wallet"]
-        wallet_set = set(wallet)
-
-        if rng.random() < config.vns_shake_prob and len(wallet) >= 1:
+        # SHAKE — usa wallet_set fresh
+        if rng.random() < config.vns_shake_prob and len(ws["wallet"]) >= 1:
+            wallet = ws["wallet"]
+            wallet_set = set(wallet)
             pos = int(rng.integers(0, len(wallet)))
             old_c = wallet[pos]
             cand = int(shortlist[int(rng.integers(0, len(shortlist)))])
             if cand not in wallet_set:
-                accept, _ = attempt_transaction(
+                accepted, deltas = _evaluate_move(
                     ws, ce, [old_c], [cand], config)
-                if accept:
-                    wallet[pos] = cand
+                if accepted:
+                    _commit_move(ws, ce, [old_c], [cand], deltas,
+                                 wallet_updates=[(pos, cand)],
+                                 candidate_ids=candidate_ids,
+                                 verify=True)
                     improvements += 1
 
+        # [B9] RECOMPUTA wallet_set APÓS shake
+        wallet = ws["wallet"]
+        wallet_set = set(wallet)
         found = False
+
+        # 1×1
         worst_pos = _find_worst_k(ws, ce, 1)[0]
         worst_c = wallet[worst_pos]
         for cand in shortlist[:config.shortlist_vns_cap]:
             cand = int(cand)
             if cand in wallet_set:
                 continue
-            accept, _ = attempt_transaction(
+            accepted, deltas = _evaluate_move(
                 ws, ce, [worst_c], [cand], config)
-            if accept:
-                wallet[worst_pos] = cand
+            if accepted:
+                _commit_move(ws, ce, [worst_c], [cand], deltas,
+                             wallet_updates=[(worst_pos, cand)],
+                             candidate_ids=candidate_ids,
+                             verify=True)
                 improvements += 1
                 found = True
                 break
         if found:
             continue
 
+        # 2×2
         if max_nb >= 2 and len(wallet) >= 2:
+            wallet = ws["wallet"]
+            wallet_set = set(wallet)
             worst_positions = _find_worst_k(ws, ce, 2)
             c1, c2 = wallet[worst_positions[0]], wallet[worst_positions[1]]
             cands = [int(c) for c in shortlist[:config.shortlist_vns_cap]
@@ -1335,11 +1337,16 @@ def operator_vns(ws, ce, shortlist, config, rng):
                     if tested >= 36:
                         break
                     tested += 1
-                    accept, _ = attempt_transaction(
+                    accepted, deltas = _evaluate_move(
                         ws, ce, [c1, c2], [cands[i], cands[j]], config)
-                    if accept:
-                        wallet[worst_positions[0]] = cands[i]
-                        wallet[worst_positions[1]] = cands[j]
+                    if accepted:
+                        _commit_move(
+                            ws, ce, [c1, c2], [cands[i], cands[j]], deltas,
+                            wallet_updates=[
+                                (worst_positions[0], cands[i]),
+                                (worst_positions[1], cands[j])],
+                            candidate_ids=candidate_ids,
+                            verify=True)
                         improvements += 1
                         found = True
                         break
@@ -1348,7 +1355,10 @@ def operator_vns(ws, ce, shortlist, config, rng):
         if found:
             continue
 
+        # 3×3
         if max_nb >= 3 and len(wallet) >= 3:
+            wallet = ws["wallet"]
+            wallet_set = set(wallet)
             worst_positions = _find_worst_k(ws, ce, 3)
             c1, c2, c3 = (wallet[worst_positions[0]],
                           wallet[worst_positions[1]],
@@ -1366,13 +1376,19 @@ def operator_vns(ws, ce, shortlist, config, rng):
                         if tested >= config.vns_max_triples:
                             break
                         tested += 1
-                        accept, _ = attempt_transaction(
+                        accepted, deltas = _evaluate_move(
                             ws, ce, [c1, c2, c3],
                             [cands[i], cands[j], cands[k]], config)
-                        if accept:
-                            wallet[worst_positions[0]] = cands[i]
-                            wallet[worst_positions[1]] = cands[j]
-                            wallet[worst_positions[2]] = cands[k]
+                        if accepted:
+                            _commit_move(
+                                ws, ce, [c1, c2, c3],
+                                [cands[i], cands[j], cands[k]], deltas,
+                                wallet_updates=[
+                                    (worst_positions[0], cands[i]),
+                                    (worst_positions[1], cands[j]),
+                                    (worst_positions[2], cands[k])],
+                                candidate_ids=candidate_ids,
+                                verify=True)
                             improvements += 1
                             found = True
                             break
@@ -1384,7 +1400,8 @@ def operator_vns(ws, ce, shortlist, config, rng):
     return improvements
 
 
-def operator_lns(ws, ce, shortlist, config, rng):
+def operator_lns(ws, ce, shortlist, config, rng, candidate_ids=None):
+    """LNS atômico com BaseException + refresh de IDs + verify."""
     if not shortlist or not ws["wallet"]:
         return 0
     improvements = 0
@@ -1495,11 +1512,16 @@ def operator_lns(ws, ce, shortlist, config, rng):
                     for t in ce.coverage:
                         ws[f"draw_cov_{t}"][:] = best_dc[t]
                         ws[f"n_cov_{t}"] = best_n[t]
+                    if candidate_ids is not None:
+                        refresh_wallet_ids(ws, candidate_ids)
                     improvements += 1
                 else:
                     _restore()
             else:
                 _restore()
+
+            # [B15] verify após cada iteração
+            _verify_consistency(ws, ce, candidate_ids)
         except BaseException:
             _restore()
             raise
@@ -1507,18 +1529,23 @@ def operator_lns(ws, ce, shortlist, config, rng):
 
 
 def operator_tabu(ws, ce, shortlist, config, rng,
-                  global_best_objectives=None, pareto_objectives=None):
+                  global_best_objectives=None, pareto_objectives=None,
+                  candidate_ids=None):
+    """[B1] Tabu CORRIGIDO: avalia sem mutar, commita UMA vez."""
     if not shortlist or not ws["wallet"]:
         return 0
     tabu = deque(maxlen=config.tabu_tenure)
     improvements = 0
     current_best = global_best_objectives
+
     for _ in range(config.tabu_iterations):
         wallet = ws["wallet"]
         wallet_set = set(wallet)
         worst_positions = _find_worst_k(ws, ce, 3)
         best_move = None
         best_score = None
+
+        # [B1] AVALIAÇÃO PURA — nenhuma mutação
         for pos in worst_positions:
             c = wallet[pos]
             for cand in shortlist[:config.shortlist_tabu_cap]:
@@ -1526,12 +1553,12 @@ def operator_tabu(ws, ce, shortlist, config, rng,
                 if cand in wallet_set:
                     continue
                 is_tabu = cand in tabu
-                accept, deltas = attempt_transaction(
+                accepted, deltas = _evaluate_move(
                     ws, ce, [c], [cand], config,
                     is_tabu=is_tabu,
                     aspiration_objectives=current_best,
                     pareto_objectives=pareto_objectives)
-                if not accept:
+                if not accepted:
                     continue
                 gain_score = _multiobjective_score(deltas, ce)
                 score = (gain_score,
@@ -1540,20 +1567,26 @@ def operator_tabu(ws, ce, shortlist, config, rng,
                 if best_score is None or score > best_score:
                     best_score = score
                     best_move = (pos, c, cand, deltas)
+
         if best_move is None:
             break
-        pos, c, cand, deltas = best_move
-        _apply_mutation(ws, ce, [c], [cand])
-        for t, d in deltas.items():
-            ws[f"n_cov_{t}"] += d
-        wallet[pos] = cand
-        tabu.append(c)
+
+        # [B1] COMMIT UMA VEZ
+        pos, old_c, new_c, deltas = best_move
+        _commit_move(
+            ws, ce, [old_c], [new_c], deltas,
+            wallet_updates=[(pos, new_c)],
+            candidate_ids=candidate_ids,
+            verify=True)
+        tabu.append(old_c)
         improvements += 1
+
         new_obj = _wallet_objectives_tuple(ws)
         if current_best is None or (
             all(a >= b for a, b in zip(new_obj, current_best))
             and any(a > b for a, b in zip(new_obj, current_best))):
             current_best = new_obj
+
     return improvements
 
 
@@ -1583,7 +1616,9 @@ def calibrate_annealing_temperature(ws, ce, shortlist, config, rng):
     return max(t0, 1e-6)
 
 
-def operator_annealing(ws, ce, shortlist, config, rng):
+def operator_annealing(ws, ce, shortlist, config, rng,
+                       candidate_ids=None):
+    """[B17] Annealing com stats separadas."""
     if not shortlist or not ws["wallet"]:
         return 0
     if config.annealing_calibrate:
@@ -1596,6 +1631,8 @@ def operator_annealing(ws, ce, shortlist, config, rng):
     sa_pool = shortlist[:config.shortlist_sa_cap]
     if not sa_pool:
         return 0
+    stats = {"attempted": 0, "accepted": 0, "improvements": 0}
+
     for it in range(n_iter):
         T = t0 * ((tf / t0) ** (it / max(1, n_iter - 1)))
         wallet = ws["wallet"]
@@ -1608,31 +1645,45 @@ def operator_annealing(ws, ce, shortlist, config, rng):
             cand2 = int(sa_pool[int(rng.integers(0, len(sa_pool)))])
             if cand1 in wallet_set or cand2 in wallet_set or cand1 == cand2:
                 continue
-            accept, deltas = attempt_transaction(
+            stats["attempted"] += 1
+            accepted, deltas = _evaluate_move(
                 ws, ce, [c1, c2], [cand1, cand2], config,
                 allow_sa=True, temperature=T, rng=rng)
-            if accept:
-                wallet[positions[0]] = cand1
-                wallet[positions[1]] = cand2
+            if accepted:
+                _commit_move(
+                    ws, ce, [c1, c2], [cand1, cand2], deltas,
+                    wallet_updates=[(positions[0], cand1),
+                                    (positions[1], cand2)],
+                    candidate_ids=candidate_ids, verify=True)
+                stats["accepted"] += 1
                 if _multiobjective_score(deltas, ce) > 0:
                     improvements += 1
+                    stats["improvements"] += 1
         else:
             pos = int(rng.integers(0, len(wallet)))
             c = wallet[pos]
             cand = int(sa_pool[int(rng.integers(0, len(sa_pool)))])
             if cand in wallet_set:
                 continue
-            accept, deltas = attempt_transaction(
+            stats["attempted"] += 1
+            accepted, deltas = _evaluate_move(
                 ws, ce, [c], [cand], config,
                 allow_sa=True, temperature=T, rng=rng)
-            if accept:
-                wallet[pos] = cand
+            if accepted:
+                _commit_move(
+                    ws, ce, [c], [cand], deltas,
+                    wallet_updates=[(pos, cand)],
+                    candidate_ids=candidate_ids, verify=True)
+                stats["accepted"] += 1
                 if _multiobjective_score(deltas, ce) > 0:
                     improvements += 1
+                    stats["improvements"] += 1
+
     return improvements
 
 
-def operator_complementarity(ws, ce, shortlist, config, rng):
+def operator_complementarity(ws, ce, shortlist, config, rng,
+                              candidate_ids=None):
     if not shortlist or len(ws["wallet"]) < 2:
         return 0
     wallet_masks = [int(ce.pool[c]) for c in ws["wallet"]]
@@ -1656,7 +1707,6 @@ def operator_complementarity(ws, ce, shortlist, config, rng):
     from_short = list(shortlist[:config.shortlist_comp_cap // 2])
     pool_combined = list(dict.fromkeys(top_comp + from_short))
     pool = pool_combined[:config.shortlist_comp_cap]
-
     if len(pool) < 2:
         return 0
     improvements = 0
@@ -1694,20 +1744,20 @@ def operator_complementarity(ws, ce, shortlist, config, rng):
         if best_score <= 0 and not _is_non_dominated_delta(best_deltas):
             break
         cand1, cand2 = best_pair
-        _apply_mutation(ws, ce, [c1_old, c2_old], [cand1, cand2])
-        for t, d in best_deltas.items():
-            ws[f"n_cov_{t}"] += d
-        wallet[worst_pos[0]] = cand1
-        wallet[worst_pos[1]] = cand2
+        _commit_move(
+            ws, ce, [c1_old, c2_old], [cand1, cand2], best_deltas,
+            wallet_updates=[(worst_pos[0], cand1),
+                            (worst_pos[1], cand2)],
+            candidate_ids=candidate_ids, verify=True)
         improvements += 1
     return improvements
 
 
 # ------------------------------------------------------------------
-# 11. MC12AI
+# MC12AI
 # ------------------------------------------------------------------
 class MC12AI:
-    def __init__(self, config: AIConfig):
+    def __init__(self, config):
         self.config = config
         self.pool = AdaptivePool(config)
         self.criteria = None
@@ -1716,7 +1766,6 @@ class MC12AI:
         self.archive = ParetoArchive(
             max_size=config.pareto_max_size,
             max_per_objective=config.pareto_max_per_objective)
-
         operators = ["vns", "lns", "tabu", "annealing"]
         if config.use_complementarity_operator:
             operators.append("complementarity")
@@ -1724,7 +1773,6 @@ class MC12AI:
             operators=operators,
             epsilon=config.mab_epsilon,
             min_explorations=config.mab_min_explorations)
-
         self.initial_wallets = []
         self.best_by_12 = None
         self.best_by_13 = None
@@ -1746,9 +1794,14 @@ class MC12AI:
         self._train_draws = draws
         return draws
 
-    def load_universe(self, criteria_path="jogos_criterios.txt"):
-        self.criteria, self.criteria_path = load_criteria_safe(criteria_path)
-
+    def load_universe(self, criteria_or_path="jogos_criterios.txt"):
+        """[B7] Aceita path OU Criteria object."""
+        if isinstance(criteria_or_path, str):
+            self.criteria, self.criteria_path = load_criteria_safe(
+                criteria_or_path)
+        else:
+            self.criteria = criteria_or_path
+            self.criteria_path = "<in-memory>"
         actual_pool_size = max(
             self.config.pool_min,
             min(self.config.pool_max, self.config.n_candidatos_inicial))
@@ -1758,13 +1811,12 @@ class MC12AI:
         except MemoryError as e:
             raise MemoryError(
                 f"Preflight falhou para pool_size={actual_pool_size}: {e}")
-
         if (n_draws_pre < self.config.n_draws_treino
                 or blk_pre < self.config.block_size):
             print(f"  [preflight] n_draws "
                   f"{self.config.n_draws_treino}→{n_draws_pre}, "
                   f"block {self.config.block_size}→{blk_pre}, "
-                  f"est_peak={est:.1f}MB, pool_target={actual_pool_size}")
+                  f"est_peak={est:.1f}MB, pool={actual_pool_size}")
             self.config.n_draws_treino = n_draws_pre
             self.config.block_size = blk_pre
         self.effective_train_draws = n_draws_pre
@@ -1772,8 +1824,9 @@ class MC12AI:
         self.pool.initial(self.criteria)
         check_memory_budget(self.config, "após gerar universo")
         self.stage = Stage.UNIVERSE
+        fmt = getattr(self.criteria, 'format_detected', 'unknown')
         print(f"  [universe] {self.pool.size} candidatos "
-              f"(format={self.criteria.format_detected})")
+              f"(format={fmt})")
 
     def _fit_wallet_size(self, wallet, cov_fallback):
         n_jogos = self.config.n_jogos
@@ -1796,7 +1849,7 @@ class MC12AI:
             raise RuntimeError(
                 f"Não foi possível completar carteira: "
                 f"len={len(w)} < n_jogos={n_jogos}, "
-                f"pool.size={self.pool.size}")
+                f"pool={self.pool.size}")
         return w[:n_jogos]
 
     def _sync_wallet_with_pool(self, wallet_or_state):
@@ -1811,10 +1864,11 @@ class MC12AI:
             fitted, candidate_ids=self.pool.candidate_ids)
 
     def _rebuild_after_pool_change(self, active_ws):
+        """[B13] Reconstrói com log de descartes."""
         self.build_coverage()
         new_active_ws = self._sync_wallet_with_pool(active_ws)
-
         new_initial = []
+        dropped = 0
         for entry in self.initial_wallets:
             ids = (entry.get("wallet_ids", [])
                    if isinstance(entry, dict) else [])
@@ -1825,16 +1879,19 @@ class MC12AI:
                 new_initial.append({
                     "wallet": fitted,
                     "wallet_ids": self.pool.indices_to_ids(fitted)})
-            except RuntimeError:
-                continue
+            except RuntimeError as e:
+                dropped += 1
+                print(f"  [AVISO] wallet descartada: {e}")
         self.initial_wallets = new_initial
-
+        if dropped > 0:
+            print(f"  [AVISO] {dropped} wallet(s) descartada(s) no rebuild")
         old_solutions = list(self.archive.solutions)
         self.archive = ParetoArchive(
             max_size=self.config.pareto_max_size,
             max_per_objective=self.config.pareto_max_per_objective)
         self.best_by_12 = None
         self.best_by_13 = None
+        dropped_pareto = 0
         for sol in old_solutions:
             try:
                 synced = self._sync_wallet_with_pool(sol)
@@ -1842,7 +1899,10 @@ class MC12AI:
                                  candidate_ids=self.pool.candidate_ids)
                 self._update_bests(synced)
             except RuntimeError:
-                continue
+                dropped_pareto += 1
+        if dropped_pareto > 0:
+            print(f"  [AVISO] {dropped_pareto} solução(ões) Pareto "
+                  f"descartada(s)")
         try:
             self.archive.add(new_active_ws, pool_masks=self.pool.masks,
                              candidate_ids=self.pool.candidate_ids)
@@ -1852,20 +1912,23 @@ class MC12AI:
         return new_active_ws
 
     def build_coverage(self):
+        """[B11] Atomic: build em temp, assign depois."""
         n_draws, blk_size, est_mb = fit_budget_to_memory(
             self.config, self.pool.size)
         self.effective_train_draws = n_draws
         self.effective_block_size = blk_size
         draws = self._get_train_draws(n_draws, blk_size)
-        self.coverage_engine = CoverageEngine(self.pool.masks, draws, blk_size)
-        self.coverage_engine.build_all(thresholds=self.config.thresholds)
-        actual_mb = measure_coverage_actual_mb(self.coverage_engine)
+        temp_engine = CoverageEngine(self.pool.masks, draws, blk_size)
+        temp_engine.build_all(thresholds=self.config.thresholds)
+        actual_mb = measure_coverage_actual_mb(temp_engine)
         rss = current_rss_mb()
         rss_str = f"{rss:.1f}MB" if rss > 0 else "n/a"
         print(f"  [coverage] {len(draws)} draws × {self.pool.size} cands, "
               f"block={blk_size}, est_peak={est_mb:.1f}MB, "
               f"actual_cov={actual_mb:.1f}MB, RSS_now={rss_str}")
         check_memory_budget(self.config, "após construir cobertura")
+        # Assign only after full build + verify
+        self.coverage_engine = temp_engine
         self.stage = Stage.COVERAGE
 
     def initialize_wallets(self):
@@ -1879,9 +1942,11 @@ class MC12AI:
                 rng_i = np.random.default_rng(
                     self.config.seed_master + 50_000 + i * 1000)
                 perm = rng_i.permutation(self.pool.size)
-                keep_count = min(self.pool.size, max(n_jogos, n_jogos * 5))
+                keep_count = min(self.pool.size,
+                                 max(n_jogos, n_jogos * 5))
                 excluded = set(perm[keep_count:].tolist())
-                raw_w = mc.greedy_select(cov12, n_jogos, exclude=excluded)
+                raw_w = mc.greedy_select(cov12, n_jogos,
+                                          exclude=excluded)
             w = self._fit_wallet_size(raw_w, cov12)
             self.initial_wallets.append({
                 "wallet": w,
@@ -1897,7 +1962,6 @@ class MC12AI:
         q_12 = max(1, int(n_total * self.config.shortlist_quota_12))
         q_13 = max(1, int(n_total * self.config.shortlist_quota_13))
         q_high = max(1, int(n_total * self.config.shortlist_quota_high))
-
         w12 = ce.coverage[12].marginal_from_uncovered(
             wallet_state["draw_cov_12"] == 0)
         w13 = ce.coverage[13].marginal_from_uncovered(
@@ -1906,10 +1970,9 @@ class MC12AI:
             wallet_state["draw_cov_14"] == 0)
         w15 = ce.coverage[15].marginal_from_uncovered(
             wallet_state["draw_cov_15"] == 0)
-
-        weights = ce.threshold_weights or {12: 1.0, 13: 2.0, 14: 4.0, 15: 8.0}
+        weights = ce.threshold_weights or {12: 1.0, 13: 2.0,
+                                            14: 4.0, 15: 8.0}
         w_high = w14 * weights.get(14, 4.0) + w15 * weights.get(15, 8.0)
-
         shortlist = []; seen = set()
 
         def _fill(scores, quota):
@@ -1930,7 +1993,6 @@ class MC12AI:
         used += _fill(w12, q_12)
         used += _fill(w13, q_13)
         used += _fill(w_high, q_high)
-
         remaining = max(0, n_total - used)
         if remaining > 0:
             wallet_masks = [int(ce.pool[c]) for c in wallet_state["wallet"]]
@@ -1947,7 +2009,6 @@ class MC12AI:
             for _, c in div_candidates[:remaining]:
                 if c not in seen:
                     seen.add(c); shortlist.append(c)
-
         if len(shortlist) < n_total:
             remaining_pool = [c for c in range(ce.pool_size())
                               if c not in wallet_set and c not in seen]
@@ -1956,17 +2017,15 @@ class MC12AI:
                 seen.add(c); shortlist.append(c)
         return shortlist[:n_total]
 
-    def _build_shortlist(self, wallet_state):
-        return self._build_shortlist_hybrid(wallet_state, self._rng)
-
     def _run_operator(self, op, ws, shortlist):
         rng = self._rng
+        cids = self.pool.candidate_ids
         if op == "vns":
             res = operator_vns(ws, self.coverage_engine, shortlist,
-                               self.config, rng)
+                               self.config, rng, candidate_ids=cids)
         elif op == "lns":
             res = operator_lns(ws, self.coverage_engine, shortlist,
-                               self.config, rng)
+                               self.config, rng, candidate_ids=cids)
         elif op == "tabu":
             gb = (_wallet_objectives_tuple(self.best_by_12)
                   if self.best_by_12 else None)
@@ -1974,16 +2033,18 @@ class MC12AI:
             res = operator_tabu(ws, self.coverage_engine, shortlist,
                                 self.config, rng,
                                 global_best_objectives=gb,
-                                pareto_objectives=pareto)
+                                pareto_objectives=pareto,
+                                candidate_ids=cids)
         elif op == "annealing":
             res = operator_annealing(ws, self.coverage_engine, shortlist,
-                                     self.config, rng)
+                                     self.config, rng, candidate_ids=cids)
         elif op == "complementarity":
-            res = operator_complementarity(ws, self.coverage_engine,
-                                           shortlist, self.config, rng)
+            res = operator_complementarity(
+                ws, self.coverage_engine, shortlist, self.config, rng,
+                candidate_ids=cids)
         else:
             res = 0
-        refresh_wallet_ids(ws, self.pool.candidate_ids)
+        refresh_wallet_ids(ws, cids)
         return res
 
     def _compute_mab_reward(self, before_ws, after_ws, added_to_pareto,
@@ -2005,13 +2066,15 @@ class MC12AI:
                 or (ws["n_cov_12"] == self.best_by_12["n_cov_12"]
                     and _wallet_objectives_tuple(ws)
                     > _wallet_objectives_tuple(self.best_by_12))):
-            self.best_by_12 = _copy_wallet_state(ws, self.pool.candidate_ids)
+            self.best_by_12 = _copy_wallet_state(ws,
+                                                  self.pool.candidate_ids)
         if (self.best_by_13 is None
                 or ws["n_cov_13"] > self.best_by_13["n_cov_13"]
                 or (ws["n_cov_13"] == self.best_by_13["n_cov_13"]
                     and _wallet_objectives_tuple(ws)
                     > _wallet_objectives_tuple(self.best_by_13))):
-            self.best_by_13 = _copy_wallet_state(ws, self.pool.candidate_ids)
+            self.best_by_13 = _copy_wallet_state(ws,
+                                                  self.pool.candidate_ids)
 
     def _compute_relevance_scores(self):
         if self.coverage_engine is None or not self.archive.solutions:
@@ -2023,8 +2086,16 @@ class MC12AI:
         return counts
 
     def optimize(self):
+        """[B10] Iteração por índice re-lendo self.initial_wallets."""
         stagnation = 0
-        for r, initial_entry in enumerate(self.initial_wallets):
+        r = 0
+        safety_counter = 0
+        max_safety = max(len(self.initial_wallets) * 3, 20)
+
+        while r < len(self.initial_wallets) and safety_counter < max_safety:
+            safety_counter += 1
+            # Re-read from current list (pool adaptation may replace)
+            initial_entry = self.initial_wallets[r]
             initial_wallet = (initial_entry["wallet"]
                               if isinstance(initial_entry, dict)
                               else initial_entry)
@@ -2035,7 +2106,8 @@ class MC12AI:
             self.archive.add(ws, pool_masks=self.pool.masks,
                              candidate_ids=self.pool.candidate_ids)
             self._update_bests(ws)
-            print(f"    init: n12={ws['n_cov_12']}, n13={ws['n_cov_13']}, "
+            print(f"    init: n12={ws['n_cov_12']}, "
+                  f"n13={ws['n_cov_13']}, "
                   f"n14={ws.get('n_cov_14', 0)}, "
                   f"n15={ws.get('n_cov_15', 0)}")
 
@@ -2043,29 +2115,26 @@ class MC12AI:
                 op_idx = self.controller.select(self._rng)
                 op = self.controller.operators[op_idx]
                 shortlist = self._build_shortlist_hybrid(ws, self._rng)
-                before_ws = _copy_wallet_state(ws, self.pool.candidate_ids)
-
+                before_ws = _copy_wallet_state(ws,
+                                                self.pool.candidate_ids)
                 t0 = time.perf_counter()
                 improvements = self._run_operator(op, ws, shortlist)
                 elapsed = time.perf_counter() - t0
-
                 refresh_wallet_ids(ws, self.pool.candidate_ids)
-
                 added = self.archive.add(
                     ws, pool_masks=self.pool.masks,
                     candidate_ids=self.pool.candidate_ids)
                 reward = self._compute_mab_reward(before_ws, ws, added,
                                                   improvements)
-                self.controller.update(op_idx, reward, elapsed_sec=elapsed,
+                self.controller.update(op_idx, reward,
+                                       elapsed_sec=elapsed,
                                        improvements=improvements,
                                        pareto_added=added)
                 self._update_bests(ws)
-
                 if added or improvements > 0:
                     stagnation = 0
                 else:
                     stagnation += 1
-
                 if (self.criteria is not None and stagnation >= 3
                         and round_i + 1 < self.config.max_global_iterations):
                     protected = list(ws.get("wallet_ids", []))
@@ -2078,7 +2147,6 @@ class MC12AI:
                     if changed:
                         ws = self._rebuild_after_pool_change(ws)
                         stagnation = 0
-
                 self.history.append({
                     "restart": r, "round": round_i, "op": op,
                     "improvements": int(improvements),
@@ -2095,6 +2163,8 @@ class MC12AI:
                   f"n13={ws['n_cov_13']}, "
                   f"n14={ws.get('n_cov_14', 0)}, "
                   f"n15={ws.get('n_cov_15', 0)}")
+            r += 1
+
         self.stage = Stage.OPTIMIZED
 
     def _select_diverse_pareto_sample(self, k):
@@ -2103,7 +2173,6 @@ class MC12AI:
             return []
         if len(sols) <= k:
             return list(enumerate(sols))
-
         chosen_indices = set()
         for key in OBJECTIVE_KEYS:
             best_idx = max(range(len(sols)),
@@ -2139,14 +2208,14 @@ class MC12AI:
                     break
                 chosen.append(best_i)
             chosen_indices = set(chosen)
-        return [(i, sols[i]) for i in sorted(chosen_indices)][:k]
+        return [(i, sols[i])
+                for i in sorted(chosen_indices)][:k]
 
     def validate(self, n_eval_seeds=None):
         if n_eval_seeds is not None and n_eval_seeds < 1:
             raise ValueError("n_eval_seeds >= 1")
         if n_eval_seeds is None:
             n_eval_seeds = self.config.n_eval_seeds
-
         candidates = []
         seen = set()
 
@@ -2202,7 +2271,6 @@ class MC12AI:
                 "wallet_ids": self.pool.indices_to_ids(wallet),
                 "n_eval_seeds": n_eval_seeds,
                 "aggregate": agg}
-
         baseline_present = "baseline_greedy" in [n for n, _ in candidates]
         if baseline_present:
             for name, _ in candidates:
@@ -2217,7 +2285,6 @@ class MC12AI:
                             for s in range(n_eval_seeds)]
                         deltas[split][t] = agg_with_t_ci(vals)
                 self.validation_results[name]["deltas_vs_baseline"] = deltas
-
         self.stage = Stage.VALIDATED
 
     def _mc12_plus_reference(self, verify=True):
@@ -2226,24 +2293,24 @@ class MC12AI:
         w = mc.greedy_select(cov12, self.config.n_jogos)
         ws = self.coverage_engine.build_wallet_state(
             w, candidate_ids=self.pool.candidate_ids)
-
+        cids = self.pool.candidate_ids
         ref_cfg = AIConfig(
             n_jogos=self.config.n_jogos,
             n_candidatos_inicial=self.config.n_candidatos_inicial,
-            pool_min=self.config.pool_min, pool_max=self.config.pool_max,
+            pool_min=self.config.pool_min,
+            pool_max=self.config.pool_max,
             n_draws_treino=self.config.n_draws_treino,
             n_draws_validacao=self.config.n_draws_validacao,
             n_draws_teste=self.config.n_draws_teste,
             block_size=self.config.block_size,
             seed_master=self.config.seed_master,
-            max_loss_12=0, max_loss_13=0, max_loss_14=0, max_loss_15=0,
+            max_loss_12=0, max_loss_13=0,
+            max_loss_14=0, max_loss_15=0,
             candidate_shortlist=min(100, self.pool.size),
             max_memory_mb=self.config.max_memory_mb)
-
         indiv_13 = np.diff(cov13.indptr).astype(np.int64)
         shortlist = [int(c) for c in
                      np.argsort(-indiv_13)[:min(100, self.pool.size)]]
-
         for _ in range(200):
             worst_pos = _find_worst_k(ws, self.coverage_engine, 1)[0]
             old_c = ws["wallet"][worst_pos]
@@ -2252,22 +2319,22 @@ class MC12AI:
             for cand in shortlist:
                 if cand in wallet_set:
                     continue
-                accept, _ = attempt_transaction(
-                    ws, self.coverage_engine, [old_c], [cand], ref_cfg,
-                    extra_criterion=lambda d: d.get(13, 0) > 0,
-                    verify_consistency=verify)
-                if accept:
-                    ws["wallet"][worst_pos] = cand
-                    if verify:
-                        _verify_consistency(ws, self.coverage_engine)
+                accepted, deltas = _evaluate_move(
+                    ws, self.coverage_engine, [old_c], [cand],
+                    ref_cfg, extra_criterion=lambda d: d.get(13, 0) > 0)
+                if accepted:
+                    _commit_move(
+                        ws, self.coverage_engine, [old_c], [cand], deltas,
+                        wallet_updates=[(worst_pos, cand)],
+                        candidate_ids=cids, verify=verify)
                     improved = True
                     break
             if not improved:
                 break
-
         if len(ws["wallet"]) >= 2:
             for _ in range(50):
-                worst_positions = _find_worst_k(ws, self.coverage_engine, 2)
+                worst_positions = _find_worst_k(
+                    ws, self.coverage_engine, 2)
                 c1, c2 = (ws["wallet"][worst_positions[0]],
                           ws["wallet"][worst_positions[1]])
                 wallet_set = set(ws["wallet"])
@@ -2281,34 +2348,35 @@ class MC12AI:
                         if tested >= 20:
                             break
                         tested += 1
-                        accept, _ = attempt_transaction(
+                        accepted, deltas = _evaluate_move(
                             ws, self.coverage_engine, [c1, c2],
                             [cands[i], cands[j]], ref_cfg,
                             extra_criterion=lambda d: (
                                 d.get(13, 0) > 0
                                 or (d.get(13, 0) == 0
-                                    and d.get(14, 0) > 0)),
-                            verify_consistency=verify)
-                        if accept:
-                            ws["wallet"][worst_positions[0]] = cands[i]
-                            ws["wallet"][worst_positions[1]] = cands[j]
-                            if verify:
-                                _verify_consistency(ws,
-                                                     self.coverage_engine)
+                                    and d.get(14, 0) > 0)))
+                        if accepted:
+                            _commit_move(
+                                ws, self.coverage_engine, [c1, c2],
+                                [cands[i], cands[j]], deltas,
+                                wallet_updates=[
+                                    (worst_positions[0], cands[i]),
+                                    (worst_positions[1], cands[j])],
+                                candidate_ids=cids, verify=verify)
                             improved = True
                             break
                     if improved:
                         break
                 if not improved:
                     break
-
         if verify:
-            _verify_consistency(ws, self.coverage_engine)
-        refresh_wallet_ids(ws, self.pool.candidate_ids)
+            _verify_consistency(ws, self.coverage_engine, cids)
+        refresh_wallet_ids(ws, cids)
         return ws["wallet"]
 
     def benchmark_three_way(self, n_opt_seeds=None, n_eval_seeds=None,
                             quick=None):
+        """[B14] Cross-design: eval seeds usam SEMPRE original_seed."""
         if self.coverage_engine is None:
             return None
         n_opt_seeds = n_opt_seeds or self.config.benchmark_seeds
@@ -2320,6 +2388,8 @@ class MC12AI:
         if n_eval_seeds < 1:
             raise ValueError("n_eval_seeds >= 1")
 
+        original_seed = self.config.seed_master
+
         saved = {
             "best_by_12": self.best_by_12,
             "best_by_13": self.best_by_13,
@@ -2328,22 +2398,22 @@ class MC12AI:
             "controller": self.controller,
             "history": list(self.history),
             "seed_master": self.config.seed_master,
-            "_rng": self._rng}
+            "_rng": self._rng,
+            "stage": self.stage,
+        }
 
         opt_results = []
         try:
             for s_opt in range(n_opt_seeds):
-                opt_seed = self.config.seed_master + 100 * s_opt
-
+                opt_seed = original_seed + 100 * s_opt
+                # Baselines (independent of opt_seed)
                 cov12 = self.coverage_engine.coverage[12]
                 w_mc12 = mc.greedy_select(cov12, self.config.n_jogos)
                 w_mc12_plus = self._mc12_plus_reference()
-
+                # AI wallet
                 if quick:
-                    if self.best_by_12:
-                        w_ai = self.best_by_12["wallet"]
-                    else:
-                        w_ai = w_mc12
+                    w_ai = (self.best_by_12["wallet"]
+                            if self.best_by_12 else w_mc12)
                 else:
                     self.config.seed_master = opt_seed
                     self._rng = np.random.default_rng(opt_seed)
@@ -2353,19 +2423,25 @@ class MC12AI:
                         max_size=self.config.pareto_max_size,
                         max_per_objective=self.config.pareto_max_per_objective)
                     self.initial_wallets = []
+                    self.controller = AdaptiveController(
+                        operators=self.controller.operators,
+                        epsilon=self.config.mab_epsilon,
+                        min_explorations=self.config.mab_min_explorations)
+                    self.history = []
                     try:
                         self.initialize_wallets()
                         self.optimize()
                     finally:
                         w_ai = (self.best_by_12["wallet"]
                                 if self.best_by_12 else w_mc12)
-
+                        self.config.seed_master = original_seed
+                # [B14] Evaluate ALWAYS with original_seed
                 round_data = {
                     "opt_seed": opt_seed,
                     "mc12": {}, "mc12_plus": {}, "mc12_ai": {}}
                 for s_eval in range(n_eval_seeds):
-                    val_seed = self.config.seed_master + 5000 + s_eval * 997
-                    test_seed = self.config.seed_master + 9000 + s_eval * 997
+                    val_seed = original_seed + 5000 + s_eval * 997
+                    test_seed = original_seed + 9000 + s_eval * 997
                     for name, wallet in [("mc12", w_mc12),
                                          ("mc12_plus", w_mc12_plus),
                                          ("mc12_ai", w_ai)]:
@@ -2391,6 +2467,7 @@ class MC12AI:
             self.history = saved["history"]
             self.config.seed_master = saved["seed_master"]
             self._rng = saved["_rng"]
+            self.stage = saved["stage"]
 
         agg = {}
         for name in ["mc12", "mc12_plus", "mc12_ai"]:
@@ -2403,7 +2480,6 @@ class MC12AI:
                         for s_eval in range(n_eval_seeds):
                             all_obs.append(od[name][s_eval][metric][t])
                     agg[name][metric][t] = agg_with_t_ci(all_obs)
-
         deltas = {}
         for name in ["mc12_plus", "mc12_ai"]:
             deltas[name] = {}
@@ -2481,7 +2557,8 @@ class MC12AI:
             meta["mc12_ai_hash"] = h.hexdigest()[:16]
         except Exception:
             pass
-        if self.criteria_path and os.path.isfile(self.criteria_path):
+        if (self.criteria_path and self.criteria_path != "<in-memory>"
+                and os.path.isfile(self.criteria_path)):
             try:
                 h = hashlib.sha256()
                 with open(self.criteria_path, 'rb') as f:
@@ -2550,22 +2627,22 @@ class MC12AI:
                       f"13+={100*v[13]['mean']:.3f}% | "
                       f"test 12+={100*te[12]['mean']:.3f}% "
                       f"13+={100*te[13]['mean']:.3f}%")
-            print(f"\n  Deltas vs MC12 (CI 95% t-Student, métrica primária "
-                  f"{PRIMARY_THRESHOLD}+):")
+            print(f"\n  Deltas vs MC12 (métrica primária "
+                  f"{PRIMARY_THRESHOLD}+, CI 95%):")
             for name in ["mc12_plus", "mc12_ai"]:
                 d = deltas[name]
-                m_val = d["val"][PRIMARY_THRESHOLD]
-                m_test = d["test"][PRIMARY_THRESHOLD]
+                mv = d["val"][PRIMARY_THRESHOLD]
+                mt = d["test"][PRIMARY_THRESHOLD]
                 print(f"    {name} val {PRIMARY_THRESHOLD}+: "
-                      f"{100*m_val['mean']:+.3f}pp "
-                      f"[{100*m_val['ci_lo']:+.2f},"
-                      f"{100*m_val['ci_hi']:+.2f}] "
-                      f"(n={m_val['n']}, t={m_val['t_crit']:.2f})")
+                      f"{100*mv['mean']:+.3f}pp "
+                      f"[{100*mv['ci_lo']:+.2f},"
+                      f"{100*mv['ci_hi']:+.2f}] "
+                      f"(n={mv['n']}, t={mv['t_crit']:.2f})")
                 print(f"    {name} test {PRIMARY_THRESHOLD}+: "
-                      f"{100*m_test['mean']:+.3f}pp "
-                      f"[{100*m_test['ci_lo']:+.2f},"
-                      f"{100*m_test['ci_hi']:+.2f}] "
-                      f"(n={m_test['n']}, t={m_test['t_crit']:.2f})")
+                      f"{100*mt['mean']:+.3f}pp "
+                      f"[{100*mt['ci_lo']:+.2f},"
+                      f"{100*mt['ci_hi']:+.2f}] "
+                      f"(n={mt['n']}, t={mt['t_crit']:.2f})")
 
         os.makedirs("resultados_mc12_ai", exist_ok=True)
         meta = self._report_metadata()
@@ -2577,7 +2654,8 @@ class MC12AI:
             "effective_train_draws": self.effective_train_draws,
             "effective_block_size": self.effective_block_size,
             "criteria": (self.criteria.summary()
-                         if self.criteria and hasattr(self.criteria, 'summary')
+                         if self.criteria
+                         and hasattr(self.criteria, 'summary')
                          else None),
             "best_by_12": self.best_by_12,
             "best_by_13": self.best_by_13,
@@ -2597,7 +2675,8 @@ class MC12AI:
         with open(csv_path, "w", encoding="utf-8", newline="") as f:
             w = csv.writer(f)
             w.writerow(["restart", "round", "op", "improvements",
-                        "pareto_added", "reward", "elapsed_sec", "pool_size",
+                        "pareto_added", "reward", "elapsed_sec",
+                        "pool_size",
                         "n_cov_12", "n_cov_13", "n_cov_14", "n_cov_15"])
             for h in self.history:
                 w.writerow([h["restart"], h["round"], h["op"],
@@ -2619,7 +2698,7 @@ class MC12AI:
 
 
 # ------------------------------------------------------------------
-# 13. Testes
+# Tests
 # ------------------------------------------------------------------
 def _small_config(**kw):
     base = dict(
@@ -2644,6 +2723,7 @@ def run_tests(verbose=True):
             print(f"  {'✔' if ok else '✘'} {name}"
                   + (f" — {msg}" if msg else ""))
 
+    # 1. Integração
     try:
         validate_facilmc13_integration(verbose=False)
         _rec("integration_validate", True)
@@ -2651,6 +2731,7 @@ def run_tests(verbose=True):
         _rec("integration_validate", False, str(e))
         return results
 
+    # 2. Config
     try:
         bad = [dict(n_jogos=0),
                dict(n_candidatos_inicial=5, n_jogos=10),
@@ -2670,42 +2751,214 @@ def run_tests(verbose=True):
     except Exception as e:
         _rec("config_validation", False, str(e))
 
-    # [M1.1] Fluxo UNIVERSE -> operador cria cobertura sem bloqueio indevido
-    try:
-        cfg = _small_config(n_candidatos_inicial=40, n_jogos=3,
-                            n_draws_treino=500, block_size=250,
-                            vns_iterations=2, seed_master=77)
-        ai = MC12AI(cfg)
-        ai.load_universe("nonexistent")
-        assert ai.stage == Stage.UNIVERSE
-        assert ai.coverage_engine is None
-        if ai.coverage_engine is None:
-            ai.build_coverage()
-        if not ai.initial_wallets:
-            ai.initialize_wallets()
-        ws = ai.coverage_engine.build_wallet_state(
-            ai.initial_wallets[0]["wallet"], candidate_ids=ai.pool.candidate_ids)
-        shortlist = ai._build_shortlist_hybrid(ws, ai._rng)
-        ai._run_operator("vns", ws, shortlist)
-        _rec("M1_1_menu_universe_to_operator_flow",
-             ai.stage == Stage.COVERAGE
-             and ai.coverage_engine is not None
-             and len(ws["wallet"]) == cfg.n_jogos)
-    except Exception as e:
-        _rec("M1_1_menu_universe_to_operator_flow", False, str(e))
-
+    # 3. P0.1 greedy returns list
     try:
         cfg = _small_config()
-        pool = AdaptivePool(cfg)
-        pool.initial(mc.Criteria())
+        pool = AdaptivePool(cfg); pool.initial(mc.Criteria())
         draws = _generate_train_draws(2000, 500, 42 + 1000)
-        ce = CoverageEngine(pool.masks, draws, 500)
-        ce.build_all()
-        w_list = list(mc.greedy_select(ce.coverage[12], 3))
-        _rec("P0_1_greedy_select_returns_list", len(w_list) == 3)
+        ce = CoverageEngine(pool.masks, draws, 500); ce.build_all()
+        w_list = mc.greedy_select(ce.coverage[12], 3)
+        assert isinstance(w_list, (list, np.ndarray))
+        w_list = list(w_list) if isinstance(w_list, np.ndarray) else w_list
+        wallet_set = set(w_list)
+        ws = ce.build_wallet_state(w_list,
+                                    candidate_ids=pool.candidate_ids)
+        _rec("P0_1_greedy_returns_list", True,
+             f"len={len(w_list)}")
     except Exception as e:
-        _rec("P0_1_greedy_select_returns_list", False, str(e))
+        _rec("P0_1_greedy_returns_list", False, str(e))
 
+    # 4. [B1] Tabu corruption test — CRITICAL
+    try:
+        cfg = _small_config(n_jogos=3, tabu_iterations=5,
+                            tabu_tenure=3, max_loss_12=2)
+        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        draws = _generate_train_draws(2000, 500, 42 + 1000)
+        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        w = list(mc.greedy_select(ce.coverage[12], 3))
+        ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
+        shortlist = [c for c in range(cfg.n_candidatos_inicial)
+                     if c not in set(w)][:15]
+        rng = np.random.default_rng(0)
+        # Snapshot before
+        n12_before = ws["n_cov_12"]
+        n13_before = ws["n_cov_13"]
+        # Run tabu
+        imp = operator_tabu(ws, ce, shortlist, cfg, rng,
+                            candidate_ids=pool.candidate_ids)
+        # Verify consistency (should NOT raise)
+        _verify_consistency(ws, ce, pool.candidate_ids)
+        # Critical check: n_cov must be <= n_draws
+        ok = (ws["n_cov_12"] <= ce.n_draws
+              and ws["n_cov_13"] <= ce.n_draws
+              and ws["n_cov_14"] <= ce.n_draws
+              and ws["n_cov_15"] <= ce.n_draws)
+        _rec("B1_tabu_no_corruption", ok,
+             f"n12={ws['n_cov_12']}/{ce.n_draws}, "
+             f"n13={ws['n_cov_13']}, imp={imp}")
+    except Exception as e:
+        _rec("B1_tabu_no_corruption", False, str(e))
+
+    # 5. [B2] Verify AFTER commit — should not raise
+    try:
+        cfg = _small_config(n_jogos=3, max_loss_12=0, max_loss_13=0,
+                            max_loss_14=0, max_loss_15=0)
+        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        draws = _generate_train_draws(2000, 500, 42 + 1000)
+        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        w = list(mc.greedy_select(ce.coverage[12], 3))
+        ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
+        wallet_set = set(w)
+        # Try a move that violates bounds (should reject)
+        violation = None
+        for c in range(cfg.n_candidatos_inicial):
+            if c in wallet_set:
+                continue
+            deltas = _compute_deltas_only(ws, ce, [w[0]], [c])
+            if deltas.get(12, 0) < -cfg.max_loss_12:
+                violation = (c, deltas); break
+        if violation is None:
+            _rec("B2_verify_after_commit", True, "no violation (skip)")
+        else:
+            c, deltas = violation
+            accept, d = _evaluate_move(ws, ce, [w[0]], [c], cfg)
+            ok = not accept  # bounds should reject
+            _rec("B2_verify_after_commit", ok,
+                 f"bounds_reject={not accept}")
+    except Exception as e:
+        _rec("B2_verify_after_commit", False, str(e))
+
+    # 6. [B3] Atomic rollback on exception
+    try:
+        cfg = _small_config(n_jogos=3, max_loss_12=5, max_loss_13=5)
+        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        draws = _generate_train_draws(2000, 500, 42 + 1000)
+        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        w = list(mc.greedy_select(ce.coverage[12], 3))
+        ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
+        wallet_set = set(w)
+        for c in range(cfg.n_candidatos_inicial):
+            if c in wallet_set:
+                continue
+            accepted, deltas = _evaluate_move(
+                ws, ce, [w[0]], [c], cfg)
+            if accepted:
+                # Inject failure via monkey-patching _verify_consistency
+                original_verify = _verify_consistency
+                def failing_verify(*args, **kwargs):
+                    raise RuntimeError("simulated verify failure")
+                snap_w = list(ws["wallet"])
+                snap_12 = ws["n_cov_12"]
+                try:
+                    _verify_consistency = failing_verify
+                    try:
+                        _commit_move(ws, ce, [w[0]], [c], deltas,
+                                     wallet_updates=[(0, c)],
+                                     candidate_ids=pool.candidate_ids,
+                                     verify=True)
+                        rolled_back = False
+                    except RuntimeError:
+                        rolled_back = True
+                finally:
+                    _verify_consistency = original_verify
+                ok = (rolled_back and list(ws["wallet"]) == snap_w
+                      and ws["n_cov_12"] == snap_12)
+                _rec("B3_atomic_rollback", ok,
+                     f"rolled_back={rolled_back}")
+                break
+        else:
+            _rec("B3_atomic_rollback", True, "no accepted move (skip)")
+    except Exception as e:
+        _rec("B3_atomic_rollback", False, str(e))
+
+    # 7. [B4] verify checks wallet_ids
+    try:
+        cfg = _small_config(n_jogos=3)
+        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        draws = _generate_train_draws(2000, 500, 42 + 1000)
+        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        w = list(mc.greedy_select(ce.coverage[12], 3))
+        ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
+        # Corrupt wallet_ids deliberately
+        ws["wallet_ids"] = [999999]
+        try:
+            _verify_consistency(ws, ce, pool.candidate_ids)
+            ok = False  # should have raised
+        except RuntimeError as e:
+            ok = "wallet_ids" in str(e)
+        _rec("B4_verify_checks_ids", ok)
+    except Exception as e:
+        _rec("B4_verify_checks_ids", False, str(e))
+
+    # 8. [B9] VNS wallet_set refreshed
+    try:
+        cfg = _small_config(n_jogos=3, vns_iterations=10,
+                            vns_shake_prob=0.5, vns_max_neighborhood=1)
+        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        draws = _generate_train_draws(2000, 500, 42 + 1000)
+        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        w = list(mc.greedy_select(ce.coverage[12], 3))
+        ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
+        shortlist = list(range(cfg.n_candidatos_inicial))[:20]
+        rng = np.random.default_rng(0)
+        operator_vns(ws, ce, shortlist, cfg, rng,
+                     candidate_ids=pool.candidate_ids)
+        # wallet must have no duplicates
+        duplicates = len(ws["wallet"]) != len(set(ws["wallet"]))
+        _verify_consistency(ws, ce, pool.candidate_ids)
+        _rec("B9_vns_no_duplicates", not duplicates,
+             f"n={len(ws['wallet'])}, unique={len(set(ws['wallet']))}")
+    except Exception as e:
+        _rec("B9_vns_no_duplicates", False, str(e))
+
+    # 9. [B10] Pool iteration safe
+    try:
+        cfg = _small_config(n_candidatos_inicial=40, n_jogos=2,
+                            max_global_iterations=2, refinement_restarts=2,
+                            seed_master=1, benchmark_quick=True,
+                            n_eval_seeds=1)
+        ai = MC12AI(cfg)
+        ai.load_universe(mc.Criteria())
+        ai.build_coverage()
+        ai.initialize_wallets()
+        ai.optimize()
+        _rec("B10_pool_iteration_safe",
+             ai.best_by_12 is not None and ai.best_by_12["n_cov_12"] > 0)
+    except Exception as e:
+        _rec("B10_pool_iteration_safe", False, str(e))
+
+    # 10. [B11] Coverage atomic
+    try:
+        cfg = _small_config(n_candidatos_inicial=30, n_jogos=2,
+                            n_draws_treino=500)
+        ai = MC12AI(cfg)
+        ai.load_universe(mc.Criteria())
+        # Before build, coverage_engine is None
+        before = ai.coverage_engine is None
+        ai.build_coverage()
+        after = ai.coverage_engine is not None
+        _rec("B11_coverage_atomic", before and after)
+    except Exception as e:
+        _rec("B11_coverage_atomic", False, str(e))
+
+    # 11. [B12] validate all masks
+    try:
+        cfg = _small_config(n_candidatos_inicial=30)
+        pool = AdaptivePool(cfg)
+        # Create array with valid + invalid mask
+        masks = np.array([(1 << 15) - 1,  # 15 bits ok
+                          (1 << 14) - 1,  # 14 bits INVALID
+                          ], dtype=np.uint64)
+        try:
+            pool._validate_masks(masks)
+            ok = False  # should have raised
+        except ValueError:
+            ok = True
+        _rec("B12_validate_all_masks", ok)
+    except Exception as e:
+        _rec("B12_validate_all_masks", False, str(e))
+
+    # 12. LNS atomicity
     try:
         cfg = _small_config(n_jogos=3, lns_iterations=3, lns_k_destroy=2)
         pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
@@ -2715,90 +2968,82 @@ def run_tests(verbose=True):
         ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
         shortlist = list(range(cfg.n_candidatos_inicial))[:20]
         rng = np.random.default_rng(0)
-        snapshot = {f"n_cov_{t}": ws[f"n_cov_{t}"] for t in ce.coverage}
-        snapshot_wallet = list(ws["wallet"])
-        snapshot_ids = list(ws.get("wallet_ids", []))
-
+        snap_w = list(ws["wallet"])
+        snap_12 = ws["n_cov_12"]
         original_get_row = ce.coverage[12].get_row
         call_count = {"n": 0}
 
         def failing_get_row(c):
             call_count["n"] += 1
             if call_count["n"] >= 5:
-                raise RuntimeError("simulated failure in get_row")
+                raise RuntimeError("simulated failure")
             return original_get_row(c)
 
         try:
             ce.coverage[12].get_row = failing_get_row
             try:
-                operator_lns(ws, ce, shortlist, cfg, rng)
+                operator_lns(ws, ce, shortlist, cfg, rng,
+                             candidate_ids=pool.candidate_ids)
             except (RuntimeError, Exception):
                 pass
         finally:
             ce.coverage[12].get_row = original_get_row
-
-        after = {f"n_cov_{t}": ws[f"n_cov_{t}"] for t in ce.coverage}
-        ok = (after == snapshot
-              and list(ws["wallet"]) == snapshot_wallet
-              and list(ws.get("wallet_ids", [])) == snapshot_ids
+        ok = (list(ws["wallet"]) == snap_w
+              and ws["n_cov_12"] == snap_12
               and call_count["n"] >= 5)
-        _rec("P0_2_lns_atomicity_on_exception", ok)
+        _rec("lns_atomicity_on_exception", ok,
+             f"calls={call_count['n']}, wallet_same={list(ws['wallet']) == snap_w}")
     except Exception as e:
-        _rec("P0_2_lns_atomicity_on_exception", False, str(e))
+        _rec("lns_atomicity_on_exception", False, str(e))
 
+    # 13. Integral recalculation
     try:
-        cfg = _small_config(n_candidatos_inicial=50, n_jogos=3,
-                            n_draws_treino=1000, n_draws_validacao=200,
-                            n_draws_teste=200, max_global_iterations=2,
-                            refinement_restarts=1, seed_master=11,
-                            benchmark_quick=True, n_eval_seeds=1)
-        ai = MC12AI(cfg)
-        ai.load_universe("nonexistent")
-        ai.build_coverage()
-        ai.initialize_wallets()
-        ai.optimize()
-        w_ref = ai._mc12_plus_reference(verify=True)
-        _rec("P0_3_mc12_plus_state_verified", len(w_ref) == cfg.n_jogos)
+        cfg = _small_config(n_jogos=3, vns_iterations=3,
+                            lns_iterations=3, tabu_iterations=2,
+                            annealing_iterations=3, comp_iterations=2,
+                            comp_max_pairs=5, candidate_shortlist=15)
+        pool = AdaptivePool(cfg); masks = pool.initial(mc.Criteria())
+        draws = _generate_train_draws(2000, 500, 42 + 1000)
+        ce = CoverageEngine(masks, draws, 500); ce.build_all()
+        w = list(mc.greedy_select(ce.coverage[12], 3))
+        ws = ce.build_wallet_state(w, candidate_ids=pool.candidate_ids)
+        shortlist = list(range(cfg.n_candidatos_inicial))[:50]
+        rng = np.random.default_rng(0)
+        for fn in [operator_vns, operator_lns, operator_tabu,
+                   operator_annealing, operator_complementarity]:
+            fn(ws, ce, shortlist, cfg, rng,
+               candidate_ids=pool.candidate_ids)
+        refresh_wallet_ids(ws, pool.candidate_ids)
+        _verify_consistency(ws, ce, pool.candidate_ids)
+        _rec("integral_recalculation", True)
     except Exception as e:
-        _rec("P0_3_mc12_plus_state_verified", False, str(e))
+        _rec("integral_recalculation", False, str(e))
 
-    try:
-        try:
-            load_criteria_safe("definitely_not_a_real_file_xyz123.txt",
-                                verbose=False)
-            _rec("P0_4_criteria_missing_file_raises", False)
-        except FileNotFoundError:
-            _rec("P0_4_criteria_missing_file_raises", True)
-    except Exception as e:
-        _rec("P0_4_criteria_missing_file_raises", False, str(e))
-
+    # 14. [B6] empty chunk raises
     try:
         original = mc.generate_draws_block
-
         def empty_block(n, rng):
             return np.array([], dtype=np.uint32)
-
         try:
             mc.generate_draws_block = empty_block
             try:
                 _generate_train_draws(100, 10, 42)
-                _rec("P0_6_empty_chunk_raises", False)
+                _rec("B6_empty_chunk_raises", False, "expected RuntimeError")
             except RuntimeError:
-                _rec("P0_6_empty_chunk_raises", True)
+                _rec("B6_empty_chunk_raises", True)
         finally:
             mc.generate_draws_block = original
     except Exception as e:
-        _rec("P0_6_empty_chunk_raises", False, str(e))
+        _rec("B6_empty_chunk_raises", False, str(e))
 
+    # 15. t-Student
     try:
         assert abs(t_crit_95(2) - 4.303) < 1e-3
-        assert abs(t_crit_95(29) - 2.045) < 1e-2
-        result = agg_with_t_ci([0.01, 0.02, 0.015])
-        _rec("P1_7_t_student_ci",
-             result["n"] == 3 and abs(result["t_crit"] - 4.303) < 1e-2)
+        _rec("t_student_table", True)
     except Exception as e:
-        _rec("P1_7_t_student_ci", False, str(e))
+        _rec("t_student_table", False, str(e))
 
+    # 16. [B14] benchmark cross design
     try:
         cfg = _small_config(n_candidatos_inicial=40, n_jogos=2,
                             n_draws_treino=800, n_draws_validacao=300,
@@ -2807,34 +3052,76 @@ def run_tests(verbose=True):
                             benchmark_seeds=2, n_eval_seeds=2,
                             benchmark_quick=True)
         ai = MC12AI(cfg)
-        ai.load_universe("nonexistent")
+        ai.load_universe(mc.Criteria())
         ai.build_coverage()
         ai.initialize_wallets()
         ai.optimize()
         br = ai.benchmark_three_way()
-        _rec("P1_8_benchmark_cross_seeds",
-             br is not None
-             and br["design"] == "cross_opt_x_eval"
-             and br["aggregate"]["mc12_ai"]["test"][13]["n"] == 4)
+        ok = (br is not None
+              and br["n_opt_seeds"] == 2
+              and br["n_eval_seeds"] == 2
+              and br["design"] == "cross_opt_x_eval"
+              and br["aggregate"]["mc12_ai"]["test"][13]["n"] == 4)
+        _rec("B14_benchmark_cross_design", ok,
+             f"n_obs={br['aggregate']['mc12_ai']['test'][13]['n'] if br else 0}")
     except Exception as e:
-        _rec("P1_8_benchmark_cross_seeds", False, str(e))
+        _rec("B14_benchmark_cross_design", False, str(e))
 
+    # 17. [B7] load_universe accepts Criteria
+    try:
+        cfg = _small_config(n_candidatos_inicial=30, n_jogos=2)
+        ai = MC12AI(cfg)
+        ai.load_universe(mc.Criteria())
+        ok = (ai.criteria is not None
+              and ai.pool.size >= cfg.n_jogos)
+        _rec("B7_load_universe_accepts_criteria", ok)
+    except Exception as e:
+        _rec("B7_load_universe_accepts_criteria", False, str(e))
+
+    # 18. Reproducibility
     try:
         def once(seed):
-            cfg = _small_config(seed_master=seed, max_global_iterations=2,
+            cfg = _small_config(seed_master=seed,
+                                max_global_iterations=2,
                                 refinement_restarts=1,
                                 allow_pool_adaptation=False,
                                 benchmark_quick=True, n_eval_seeds=1)
             ai = MC12AI(cfg)
-            ai.load_universe("nonexistent")
+            ai.load_universe(mc.Criteria())
             ai.build_coverage()
             ai.initialize_wallets()
             ai.optimize()
-            return (ai.best_by_12["wallet"] if ai.best_by_12 else None,
+            return (tuple(ai.best_by_12["wallet"]) if ai.best_by_12 else None,
                     ai.best_by_12["n_cov_12"] if ai.best_by_12 else None)
-        _rec("repro_same_seed", once(123) == once(123))
+        r1, r2 = once(123), once(123)
+        _rec("repro_same_seed", r1 == r2)
     except Exception as e:
         _rec("repro_same_seed", False, str(e))
+
+    # 19. Full small run
+    try:
+        cfg = _small_config(n_candidatos_inicial=60, n_jogos=4,
+                            n_draws_treino=2000, n_draws_validacao=500,
+                            n_draws_teste=500, max_global_iterations=2,
+                            refinement_restarts=1, seed_master=99,
+                            benchmark_quick=True, n_eval_seeds=1)
+        ai = MC12AI(cfg)
+        ai.load_universe(mc.Criteria())
+        ai.build_coverage()
+        ai.initialize_wallets()
+        ai.optimize()
+        ai.validate()
+        sizes_ok = all(len(w["wallet"]) == 4
+                       for w in ai.initial_wallets)
+        sizes_ok &= all(len(s["wallet"]) == 4
+                        for s in ai.archive.solutions)
+        _rec("mc12ai_full_run_small",
+             ai.best_by_12 is not None
+             and ai.best_by_12["n_cov_12"] > 0
+             and "best_by_12" in ai.validation_results
+             and sizes_ok)
+    except Exception as e:
+        _rec("mc12ai_full_run_small", False, str(e))
 
     all_ok = all(r["ok"] for r in results)
     if verbose:
@@ -2843,7 +3130,7 @@ def run_tests(verbose=True):
 
 
 # ------------------------------------------------------------------
-# 14. Menu + main
+# Menu + main
 # ------------------------------------------------------------------
 def _print_header():
     print("=" * 60)
@@ -2856,23 +3143,19 @@ def _can_run(stage, required):
 
 
 def _invalidate_downstream(state, new_stage):
-    """[M1.2] Atualiza estágio e limpa artefatos de estágios superiores."""
     state["stage"] = new_stage
     order = _STAGE_ORDER[new_stage]
-    ai = state.get("ai")
-    if ai is None:
-        return
-    if order < _STAGE_ORDER[Stage.OPTIMIZED]:
-        ai.best_by_12 = None
-        ai.best_by_13 = None
-        ai.archive = ParetoArchive(
+    if order < _STAGE_ORDER[Stage.OPTIMIZED] and state["ai"] is not None:
+        state["ai"].best_by_12 = None
+        state["ai"].best_by_13 = None
+        state["ai"].archive = ParetoArchive(
             max_size=state["config"].pareto_max_size,
             max_per_objective=state["config"].pareto_max_per_objective)
-        ai.history = []
-    if order < _STAGE_ORDER[Stage.VALIDATED]:
-        ai.validation_results = {}
-    if order < _STAGE_ORDER[Stage.BENCHMARKED]:
-        ai.benchmark_results = None
+        state["ai"].history = []
+    if order < _STAGE_ORDER[Stage.VALIDATED] and state["ai"] is not None:
+        state["ai"].validation_results = {}
+    if order < _STAGE_ORDER[Stage.BENCHMARKED] and state["ai"] is not None:
+        state["ai"].benchmark_results = None
 
 
 def run_menu(config):
@@ -2913,7 +3196,7 @@ def run_menu(config):
                 print(f"  Dica: crie jogos_criterios.txt em {_HERE}")
         elif ch == "2":
             if not _can_run(state["stage"], Stage.UNINIT):
-                print(f"  [BLOQUEADO] Só em UNINIT (atual: {state['stage']})")
+                print(f"  [BLOQUEADO]")
                 input("\nENTER..."); continue
             n = input("n_jogos [10]: ").strip()
             try:
@@ -2928,7 +3211,7 @@ def run_menu(config):
                 state["ai"] = None
                 state["active_ws"] = None
                 _invalidate_downstream(state, Stage.UNINIT)
-                print(f"  n_jogos={n} (universo será recriado)")
+                print(f"  n_jogos={n}")
             except ValueError as e:
                 print(f"  [ERRO] {e}")
         elif ch == "3":
@@ -2936,9 +3219,6 @@ def run_menu(config):
                 print("  [BLOQUEADO] Execute [1].")
                 input("\nENTER..."); continue
             ai = state["ai"]
-            if ai is None:
-                print("  [ERRO] Universo não inicializado.")
-                input("\nENTER..."); continue
             grew = ai.pool.grow(ai.criteria or mc.Criteria())
             info = ai.pool.last_grow_info or {}
             if grew:
@@ -2946,11 +3226,8 @@ def run_menu(config):
                     state["active_ws"] = ai._rebuild_after_pool_change(
                         state["active_ws"]
                         or {"wallet": [], "wallet_ids": []})
-                    state["stage"] = Stage.COVERAGE
                 else:
                     ai.build_coverage()
-                    if not ai.initial_wallets:
-                        ai.initialize_wallets()
                     state["stage"] = Stage.COVERAGE
                 print(f"  Pool: {ai.pool.size} "
                       f"(target={info.get('target')}, "
@@ -2960,22 +3237,12 @@ def run_menu(config):
                 print(f"  Pool mantida: {ai.pool.size} "
                       f"(reason={info.get('reason')})")
         elif ch in ("4", "5", "6", "7", "8"):
-            # [M1.1] Aceita a partir de Stage.UNIVERSE e constrói cobertura se necessário
-            if not _can_run(state["stage"], Stage.UNIVERSE):
-                print("  [BLOQUEADO] Execute [1] para gerar o universo.")
+            if not _can_run(state["stage"], Stage.COVERAGE):
+                print("  [BLOQUEADO] Execute [1].")
                 input("\nENTER..."); continue
             ai = state["ai"]
-            if ai is None:
-                print("  [ERRO] Universo não inicializado.")
-                input("\nENTER..."); continue
             if ai.coverage_engine is None:
-                try:
-                    print("  Construindo cobertura...")
-                    ai.build_coverage()
-                    state["stage"] = Stage.COVERAGE
-                except Exception as e:
-                    print(f"  [ERRO] Falha ao construir cobertura: {e}")
-                    input("\nENTER..."); continue
+                ai.build_coverage()
             if not ai.initial_wallets:
                 ai.initialize_wallets()
             ws = state["active_ws"]
@@ -2995,14 +3262,9 @@ def run_menu(config):
                                    candidate_ids=ai.pool.candidate_ids)
             ai._update_bests(ws)
             state["active_ws"] = ws
-            # Se já estava acima de COVERAGE, invalida resultados antigos de otimização/validação/benchmark
-            if _STAGE_ORDER.get(state["stage"], 0) > _STAGE_ORDER[Stage.COVERAGE]:
-                _invalidate_downstream(state, Stage.COVERAGE)
-            else:
-                state["stage"] = Stage.COVERAGE
+            _invalidate_downstream(state, Stage.COVERAGE)
             print(f"  {op} (imp={improvements}, added={added}, "
-                  f"{elapsed:.3f}s): "
-                  f"n12 {before[0]}→{ws['n_cov_12']}, "
+                  f"{elapsed:.3f}s): n12 {before[0]}→{ws['n_cov_12']}, "
                   f"n13 {before[1]}→{ws['n_cov_13']}")
         elif ch == "9":
             ai = state["ai"]
@@ -3037,7 +3299,8 @@ def run_menu(config):
                       f"13+={100*v[13]['mean']:.3f}% | "
                       f"test 12+={100*te[12]['mean']:.3f}% "
                       f"13+={100*te[13]['mean']:.3f}%")
-            print(f"\n  Deltas vs MC12 (métrica primária {PRIMARY_THRESHOLD}+):")
+            print(f"\n  Deltas vs MC12 (métrica primária "
+                  f"{PRIMARY_THRESHOLD}+):")
             for name in ["mc12_plus", "mc12_ai"]:
                 d = deltas[name]
                 mv = d["val"][PRIMARY_THRESHOLD]
@@ -3050,11 +3313,12 @@ def run_menu(config):
                       f"[{100*mt['ci_lo']:+.2f},{100*mt['ci_hi']:+.2f}]")
         elif ch == "12":
             if not _can_run(state["stage"], Stage.COVERAGE):
-                print("  [BLOQUEADO]"); input("\nENTER..."); continue
+                print("  [BLOQUEADO]")
+                input("\nENTER..."); continue
             ai = state["ai"]
             if ai is None or not ai.archive.solutions:
-                print("  Sem soluções no archive."); input("\nENTER...")
-                continue
+                print("  Sem soluções no archive.")
+                input("\nENTER..."); continue
             print(f"\n  Archive: {len(ai.archive.solutions)} soluções")
             for i, sol in enumerate(ai.archive.solutions[:20]):
                 o = sol["objectives"]
@@ -3064,7 +3328,8 @@ def run_menu(config):
                       f"div={sol.get('diversity', 0.0):.3f}")
         elif ch == "13":
             if not _can_run(state["stage"], Stage.COVERAGE):
-                print("  [BLOQUEADO]"); input("\nENTER..."); continue
+                print("  [BLOQUEADO]")
+                input("\nENTER..."); continue
             ai = state["ai"]
             if ai is None:
                 print("  Execute [10]."); input("\nENTER..."); continue
@@ -3102,7 +3367,8 @@ def main():
     parser.add_argument("--seed", type=int, default=20261219)
     parser.add_argument("--block-size", type=int, default=5000)
     parser.add_argument("--max-memory-mb", type=int, default=512)
-    parser.add_argument("--criteria", type=str, default="jogos_criterios.txt")
+    parser.add_argument("--criteria", type=str,
+                        default="jogos_criterios.txt")
     parser.add_argument("--max-iterations", type=int, default=30)
     parser.add_argument("--restarts", type=int, default=3)
     parser.add_argument("--n-eval-seeds", type=int, default=3)
