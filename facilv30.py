@@ -58,6 +58,14 @@ except ImportError:
     _lab = None
     _HAS_LAB = False
 
+try:
+    from mc12_ai_engine import AIConfig, MC12AIEngine
+    HAS_MC12_AI = True
+except ImportError as e:
+    AIConfig = None
+    MC12AIEngine = None
+    HAS_MC12_AI = False
+    print(f"[AVISO] MC12-AI indisponível: {e}")
 
 def _lab_available():
     return _HAS_LAB
@@ -2580,6 +2588,88 @@ def run_pre_publication_tests(contests):
 
 
 # ============================================================
+# INTEGRAÇÃO MC12-AI
+# ============================================================
+
+def executar_mc12_ai_integrado(
+    opt,
+    pool,
+    contests,
+    n_games,
+    mc_n_draws=30000,
+    seed=20261220
+):
+    if not HAS_MC12_AI:
+        print("MC12-AI não está disponível.")
+        return None
+
+    # Pool já passou pelos filtros do Facilv30.
+    if not pool:
+        print("Pool elegível vazio.")
+        return None
+
+    # Histórico completo: combinações ordenadas.
+    historico = {
+        tuple(sorted(int(x) for x in c["dezenas"]))
+        for c in contests
+    }
+
+    # Remoção de combinações históricas.
+    pool_limpo = [
+        tuple(sorted(int(x) for x in jogo))
+        for jogo in pool
+        if tuple(sorted(int(x) for x in jogo)) not in historico
+    ]
+
+    pool_limpo = list(dict.fromkeys(pool_limpo))
+
+    if len(pool_limpo) < n_games:
+        print("Pool insuficiente após filtros históricos.")
+        return None
+
+    config = AIConfig(
+        n_jogos=n_games,
+        n_candidatos_inicial=min(500, len(pool_limpo)),
+        n_draws_treino=mc_n_draws,
+        seed_master=seed
+    )
+
+    engine = MC12AIEngine(pool_limpo, config)
+
+    engine.build_coverage()
+    engine.initialize_wallets()
+    engine.optimize()
+
+    carteira = engine.get_best_wallet()
+
+    # Validação adicional contra o pool e o histórico.
+    validos = []
+    for jogo in carteira:
+        jogo = tuple(sorted(int(x) for x in jogo))
+
+        if len(jogo) != 15 or len(set(jogo)) != 15:
+            raise RuntimeError("Jogo estruturalmente inválido.")
+
+        if jogo not in set(pool_limpo):
+            raise RuntimeError("Jogo fora do pool original filtrado.")
+
+        if jogo in historico:
+            raise RuntimeError("Combinação histórica detectada.")
+
+        validos.append(jogo)
+
+    if len(validos) != n_games or len(set(validos)) != n_games:
+        raise RuntimeError("Carteira final inválida ou com duplicatas.")
+
+    print("\n🎯 CARTEIRA MC12-AI")
+    for i, jogo in enumerate(validos, 1):
+        print(f" {i:02d}. {' '.join(f'{d:02d}' for d in jogo)}")
+
+    print(f"\n✅ {len(validos)} jogos aprovados.")
+    return validos
+
+
+# ============================================================
 # MAIN
 # ============================================================
 def main():
@@ -2617,6 +2707,7 @@ def main():
         print("9.  SUGERIR faixas via AdaptiveStructuralProfile (labfacil)")
         print("10. VALIDAR universos A/B (sem otimização)")
         print("11. PRE-PUBLICATION TESTS v50.1.4")
+        print("12. MC12-AI — Otimização inteligente")
         print("0.  Sair")
         op = input("Escolha: ").strip()
 
