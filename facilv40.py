@@ -749,10 +749,10 @@ class CoverageEngine:
         self.draws = draws
         self.n_draws = len(draws)
         self.thresholds = thresholds
+        self.n_cand = len(pool_masks)
         self.coverage = _build_dense_draw_coverage(
             pool_masks, draws, thresholds)
         self.threshold_weights = self._compute_weights()
-        self.n_cand = len(pool_masks)
 
     def _compute_weights(self):
         denom = max(1, self.n_draws)
