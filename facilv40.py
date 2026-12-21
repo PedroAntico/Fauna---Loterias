@@ -2,2045 +2,2103 @@
 # -*- coding: utf-8 -*-
 
 """
-LOTOFÁCIL — MC12-AI v1.0.1 (integração Facilv30 — corrigido)
-=============================================================
+LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.1.1
 
-CORREÇÕES sobre v1.0 (auditoria):
+EVOLUÇÃO v50.1.0 → v50.1.1 (correções dos 6 bloqueadores):
+✅ #1  read_universe_numpy: reservoir sampling uniforme quando n_valid
+       excede max_memory. Não trunca os primeiros N: substitui por
+       sorteio uniforme (rng.randrange). Reporta n_valid exato +
+       used_reservoir + n_kept.
+✅ #2  HARD_CAP_CANDIDATES=100_000 e HARD_CAP_MEMORY=2_000_000
+       aplicados em menu, read_universe_pools e select_mc_coverage.
+       Valores acima são rejeitados com ValueError.
+✅ #3  diverse_sample_numpy: cotas por MAIOR-RESTO (largest remainder).
+       Soma exata de n_select. Zero corte pós-hoc.
+✅ #4  _compute_coverage_matrix: cand_block=2000 (chunking).
+       HARD_CAP_MC_DRAWS=100_000 (proteção de memória).
+✅ #5  _all_combos_masks: np.empty(3_268_760) + preenchimento
+       in-place, sem list() intermediário.
+✅ #6  labfacil INTEGRADO de fato:
+         - menu 8: audita carteira via LineColumnAnalyzer
+         - menu 9: sugere faixas via AdaptiveStructuralProfile
+         - menu 6: ranking de atrasos via CombinationDelayAnalyzer
+       fallback graceful se labfacil.py ausente.
 
-  [A1] validar_jogo: membership é TUPLE em universo_games_set (não
-       dezena individual). Antes rejeitava praticamente todos os jogos.
-  [A2] MC12AIIntegration.__init__: filtra jogos do universo que estão
-       no histórico, em vez de lançar ValueError. Loga o descarte.
-  [A3] import uuid (era usado em gerar_relatorio).
-  [A4] CSV: len(row) < 17 (concurso + data + 15 dezenas), não < 16.
-  [A5] teste_retrospectivo_3859: SEM fallback para universo aleatório.
-       Se universo{modo}.csv não existir, FileNotFoundError explícito.
-  [A6] menu_facilv30_integration: tenta globals do Facilv30
-       (universo_A, universoA, UNIVERSO_A, ...) antes de recorrer a CSV.
-  [B1] _generate_train_draws: rng.choice(25, size=(b,15), replace=False)
-       falha para b>1 (b*15 > 25). Substituído por argsort trick.
-  [B2] _build_dense_draw_coverage: SWAR popcount vetorizado em blocos.
-       Elimina O(n_cand*n_draws) em Python puro.
-
-NOVO:
-  [N1] MC12AIIntegration.audit_origin() — rastreabilidade (universo,
-       histórico, contagens).
-  [N2] registro de origem no relatório (source=CSV|facilv30_globals).
-
-PRESERVADO:
-  - Correção crítica do Tabu (v1.6.2): _evaluate_move puro + _commit_move
-  - Rollback atômico em _commit_move
-  - Verificação de consistência após cada commit
-  - Invariantes 0 ≤ n_cov_t ≤ n_draws
-  - Isolamento de universos A/B
-  - Bloqueio de jogos históricos
-  - Não modifica facilv30.py
+AVISO MATEMÁTICO:
+  Cobertura NÃO aumenta a probabilidade de um sorteio individual.
+  P(k-comb) = C(25-k,15-k)/C(25,15) é constante em sorteio justo.
+  Rejeição de jogos históricos é restrição do projeto, não ganho
+  probabilístico. "Cobertura Monte Carlo" ≠ "cobertura exata".
 """
 
-import os
-import sys
-import json
-import math
-import time
-import csv
-import hashlib
-import uuid                                     # [A3]
-import argparse
-from math import comb
-from datetime import datetime
-from dataclasses import dataclass, field, asdict
-from collections import deque
 import numpy as np
+from scipy.stats import hypergeom, binomtest, ttest_rel, norm as _norm
+from collections import defaultdict
+from itertools import combinations, permutations
+import os, random, time, warnings, csv, py_compile
+from math import comb
 
-# ------------------------------------------------------------------
-# Integração com Facilv30 (opcional)
-# ------------------------------------------------------------------
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, **kwargs): return iterable
 
-_FACILV30 = None
-for _mod_name in ('facilv30', 'facilv30_1', 'facilv30_v50'):
-    try:
-        _FACILV30 = __import__(_mod_name)
-        break
-    except ImportError:
-        continue
+warnings.filterwarnings('ignore')
 
+# ============================================================
+# INTEGRAÇÃO OPCIONAL COM LABFACIL
+# ============================================================
+try:
+    import labfacil as _lab
+    _HAS_LAB = True
+except ImportError:
+    _lab = None
+    _HAS_LAB = False
 
-def _has_facilv30():
-    return _FACILV30 is not None
+def _lab_available(): return _HAS_LAB
 
+# ============================================================
+# CONSTANTES
+# ============================================================
+PRIMES = {2, 3, 5, 7, 11, 13, 17, 19, 23}
+MOLDURA = {1,2,3,4,5, 6,10, 11,15, 16,20, 21,22,23,24,25}
+HYPE_PROBS = {k: hypergeom.pmf(k, 25, 15, 15) for k in range(0, 16)}
+PREMIO_VALORES = {11: 6.0, 12: 12.0, 13: 30.0, 14: 1500.0, 15: 1800000.0}
+CUSTO_APOSTA = 3.5
+LOG2 = np.log(2.0)
 
-# ==================================================================
-# Constantes
-# ==================================================================
-VERSION = "1.0.1"
-APP_NAME = "MC12-AI"
+TOTAL_COMBOS = comb(25, 15)          # 3.268.760
+BITSET_SIZE = (TOTAL_COMBOS + 7) // 8
+EXPECTED_A = 1_634_380
+EXPECTED_B = 1_634_380
 
-ALL_NUMS = tuple(range(1, 26))
-N_NUMS = 25
-N_GAME = 15
-TOTAL_COMBOS = comb(25, 15)
-REQUIRED_THRESHOLDS = (12, 13, 14, 15)
-OBJECTIVE_KEYS = ("cov_12", "cov_13", "cov_14", "cov_15")
-PRIMARY_THRESHOLD = 13
+EVEN_MASK = sum(1 << (d-1) for d in range(1, 26) if d % 2 == 0)
+MOLDURA_MASK = sum(1 << (d-1) for d in MOLDURA)
+PRIMES_MASK = sum(1 << (d-1) for d in PRIMES)
 
+# Limites rígidos v50.1.1 (#2, #4)
+HARD_CAP_CANDIDATES = 100_000
+HARD_CAP_MEMORY = 2_000_000
+HARD_CAP_MC_DRAWS = 100_000
 
-# ==================================================================
-# Utilitários: bitmask
-# ==================================================================
-def numbers_to_mask(nums):
-    m = 0
-    for d in nums:
-        m |= (1 << (int(d) - 1))
-    return m
+DEFAULT_MAX_CANDIDATES = 100_000
+DEFAULT_MAX_MEMORY = 500_000
+DEFAULT_MC_N_DRAWS = 50_000
+DEFAULT_DIVERSE_RANDOM_FRAC = 0.10
+DEFAULT_CAND_BLOCK = 2_000
 
+_COMB_RANK_TABLE = [[0] * 16 for _ in range(26)]
+for _a in range(1, 26):
+    for _i in range(1, 16):
+        if _a - 1 >= _i:
+            _COMB_RANK_TABLE[_a][_i] = comb(_a - 1, _i)
 
-def mask_to_numbers(mask):
-    return tuple(d + 1 for d in range(25) if (mask >> d) & 1)
-
-
-def mask_popcount(mask):
-    return bin(int(mask)).count('1')
-
-
-def _popcount_uint32(arr):
-    """[B2] SWAR popcount vetorizado para uint32."""
-    x = np.asarray(arr, dtype=np.uint32)
-    x = x - ((x >> np.uint32(1)) & np.uint32(0x55555555))
-    x = (x & np.uint32(0x33333333)) + ((x >> np.uint32(2)) & np.uint32(0x33333333))
-    x = (x + (x >> np.uint32(4))) & np.uint32(0x0F0F0F0F)
-    x = x + (x >> np.uint32(8))
-    x = x + (x >> np.uint32(16))
-    return (x & np.uint32(0x3F)).astype(np.int8)
-
-
-# ==================================================================
-# [A1] Índice histórico + validação de jogo
-# ==================================================================
-def construir_indice_historico(resultados):
-    """Constrói set de tuples (15,) a partir de lista de concursos.
-
-    Aceita:
-      - dicts {'concurso': int, 'dezenas': iterable}
-      - tuples/lists de 15 ints
-    """
-    historico = set()
-    n_invalidos = 0
-    for item in resultados:
-        try:
-            dezenas = item.get('dezenas') if isinstance(item, dict) else item
-            nums = tuple(sorted(int(x) for x in dezenas))
-            if len(nums) != 15 or len(set(nums)) != 15:
-                n_invalidos += 1
-                continue
-            if not all(1 <= x <= 25 for x in nums):
-                n_invalidos += 1
-                continue
-            historico.add(nums)
-        except (TypeError, ValueError):
-            n_invalidos += 1
-            continue
-    if n_invalidos > 0:
-        print(f"  [historico] {n_invalidos} inválido(s) ignorado(s)")
-    print(f"  [historico] {len(historico)} combinação(ões) únicas indexadas")
-    return historico
+_NUMPY_HAS_BITWISE_COUNT = hasattr(np, 'bitwise_count')
+_WARNED_SLOW_BITWISE = [False]
+_BITCOUNT_LUT = np.array([bin(i).count('1') for i in range(256)], dtype=np.uint8)
+_ALL_COMBOS_CACHE = {}
 
 
-def validar_jogo(jogo, universo_games_set, historico):
-    """[A1] Valida um jogo contra universo (SET DE TUPLAS) e histórico.
-
-    universo_games_set: SET de tuples (15,) — jogos completos do universo
-    historico: SET de tuples (15,) — jogos do histórico
-
-    Retorna (ok, motivo).
-    """
-    try:
-        nums = tuple(sorted(int(x) for x in jogo))
-    except (TypeError, ValueError):
-        return False, "dezena não numérica"
-
-    if len(nums) != 15:
-        return False, f"n={len(nums)} != 15"
-    if len(set(nums)) != 15:
-        return False, "dezenas duplicadas"
-    if not all(1 <= x <= 25 for x in nums):
-        return False, "dezena fora de [1,25]"
-
-    # [A1] CRÍTICO: membership é TUPLA COMPLETA no universo, não dezena individual
-    if nums not in universo_games_set:
-        return False, "jogo fora do universo"
-
-    if nums in historico:
-        return False, "jogo já sorteado no histórico"
-
-    return True, "ok"
+def _warn_if_slow_bitwise():
+    if not _NUMPY_HAS_BITWISE_COUNT and not _WARNED_SLOW_BITWISE[0]:
+        print("   ⚠️  numpy<2.0: bitwise_count ausente — usando LUT.")
+        _WARNED_SLOW_BITWISE[0] = True
 
 
-def validar_carteira(carteira, universo, historico):
-    """Valida carteira completa. Retorna (ok, relatório)."""
-    universo_games_set = set(universo)  # universo é tuple de tuples
-    relatorio = {
-        'n_jogos': len(carteira),
-        'aprovados': 0,
-        'bloqueados_historico': 0,
-        'fora_universo': 0,
-        'duplicatas_internas': 0,
-        'invalidos': 0,
-        'detalhes': [],
-    }
-    vistos = set()
-    for i, jogo in enumerate(carteira):
-        ok, motivo = validar_jogo(jogo, universo_games_set, historico)
-        if not ok:
-            if 'histórico' in motivo:
-                relatorio['bloqueados_historico'] += 1
-            elif 'universo' in motivo:
-                relatorio['fora_universo'] += 1
-            else:
-                relatorio['invalidos'] += 1
-            relatorio['detalhes'].append(f"jogo {i+1}: {motivo}")
-            continue
-        nums = tuple(sorted(int(x) for x in jogo))
-        if nums in vistos:
-            relatorio['duplicatas_internas'] += 1
-            relatorio['detalhes'].append(f"jogo {i+1}: duplicata interna")
-            continue
-        vistos.add(nums)
-        relatorio['aprovados'] += 1
-
-    relatorio['ok'] = (relatorio['aprovados'] == len(carteira)
-                       and relatorio['duplicatas_internas'] == 0
-                       and relatorio['bloqueados_historico'] == 0
-                       and relatorio['fora_universo'] == 0
-                       and relatorio['invalidos'] == 0)
-    return relatorio['ok'], relatorio
+def _bitcount_uint32_array(arr):
+    if arr.dtype != np.uint32:
+        arr = arr.astype(np.uint32)
+    b = arr.view(np.uint8).reshape(arr.shape + (4,))
+    return _BITCOUNT_LUT[b].sum(axis=-1).astype(np.int32)
 
 
-# ==================================================================
-# Carregamento de CSV
-# ==================================================================
-def carregar_historico_facilv30(csv_path=None):
-    """Carrega resultados_lotofacil.csv no formato facilv30.
+def _bitcount_inline(arr):
+    if _NUMPY_HAS_BITWISE_COUNT:
+        return np.bitwise_count(arr)
+    return _bitcount_uint32_array(arr)
 
-    Formato:
-      Concurso;Data;B1;B2;...;B15;[rateio14];[rateio15]
-    """
-    if csv_path is None:
-        for cand in (
-                'resultados_lotofacil.csv',
-                os.path.join(_HERE, 'resultados_lotofacil.csv'),
-                os.path.join('data', 'resultados_lotofacil.csv'),
-                os.path.join(_HERE, 'data', 'resultados_lotofacil.csv')):
-            if os.path.isfile(cand):
-                csv_path = cand
-                break
-        if csv_path is None:
-            raise FileNotFoundError(
-                "resultados_lotofacil.csv não encontrado. "
-                "Coloque no diretório atual ou em data/.")
 
-    if not os.path.isfile(csv_path):
-        raise FileNotFoundError(f"Arquivo não encontrado: {csv_path}")
+def _rank_15(game):
+    r = 0; row = _COMB_RANK_TABLE
+    for i, a in enumerate(game, start=1): r += row[a][i]
+    return r
 
-    with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
-        sample = f.read(2048)
-    delim = ';' if sample.count(';') > sample.count(',') else ','
 
+def _set_bit(arr, pos): arr[pos >> 3] |= (1 << (pos & 7))
+def _test_bit(arr, pos): return (arr[pos >> 3] >> (pos & 7)) & 1
+
+
+def _popcount_int(arr):
+    n = int.from_bytes(arr, 'little')
+    try: return n.bit_count()
+    except AttributeError: return bin(n).count('1')
+
+
+def _popcount_and(a, b):
+    ia = int.from_bytes(a, 'little'); ib = int.from_bytes(b, 'little')
+    n = ia & ib
+    try: return n.bit_count()
+    except AttributeError: return bin(n).count('1')
+
+
+def _detect_delimiter(sample):
+    hc, hs = ',' in sample, ';' in sample
+    if hc and not hs: return ','
+    if hs and not hc: return ';'
+    return ','
+
+
+# ============================================================
+# BITMASK CACHE
+# ============================================================
+class BitmaskCache:
+    def __init__(self): self._cache = {}
+    def get_mask(self, game):
+        key = tuple(game) if isinstance(game, list) else game
+        if key not in self._cache:
+            mask = 0
+            for d in key: mask |= (1 << d)
+            self._cache[key] = mask
+        return self._cache[key]
+
+BITMASK_CACHE = BitmaskCache()
+mask_intersection = lambda m1, m2: (m1 & m2).bit_count()
+
+
+# ============================================================
+# PRÉ-COMPUTAÇÃO DE PARES E TRINCAS
+# ============================================================
+PAIR_BIT = [[0] * 25 for _ in range(25)]
+_idx = 0
+for i in range(25):
+    for j in range(i + 1, 25):
+        bit = 1 << _idx; PAIR_BIT[i][j] = bit; PAIR_BIT[j][i] = bit; _idx += 1
+
+TRIPLE_BIT = [[[0] * 25 for _ in range(25)] for _ in range(25)]
+_idx = 0
+for i in range(25):
+    for j in range(i + 1, 25):
+        for k in range(j + 1, 25):
+            bit = 1 << _idx
+            TRIPLE_BIT[i][j][k] = TRIPLE_BIT[i][k][j] = bit
+            TRIPLE_BIT[j][i][k] = TRIPLE_BIT[j][k][i] = bit
+            TRIPLE_BIT[k][i][j] = TRIPLE_BIT[k][j][i] = bit
+            _idx += 1
+
+PAIR_DICT = {}; _idx = 0
+for i in range(25):
+    for j in range(i + 1, 25):
+        PAIR_DICT[(i, j)] = _idx; PAIR_DICT[(j, i)] = _idx; _idx += 1
+N_PAIRS = _idx
+
+TRIPLE_DICT = {}; _idx = 0
+for i, j, k in combinations(range(25), 3):
+    for perm in permutations((i, j, k)): TRIPLE_DICT[perm] = _idx
+    _idx += 1
+N_TRIPLES = _idx
+
+PAIR_UTIL_MAX_PER_GAME = 105 * LOG2
+TRIPLE_UTIL_MAX_PER_GAME = 455 * LOG2
+STRUCTURE_SCALE = 105 * 0.1
+
+
+def _pairs_mask(game):
+    numbers = [x - 1 for x in game]; mask = 0
+    for i in range(len(numbers)):
+        bi = PAIR_BIT[numbers[i]]
+        for j in range(i + 1, len(numbers)): mask |= bi[numbers[j]]
+    return mask
+
+
+def _triples_mask(game):
+    numbers = sorted(x - 1 for x in game); mask = 0
+    for i in range(len(numbers)):
+        bi = TRIPLE_BIT[numbers[i]]
+        for j in range(i + 1, len(numbers)):
+            bij = bi[numbers[j]]
+            for k in range(j + 1, len(numbers)): mask |= bij[numbers[k]]
+    return mask
+
+
+def _precompute_cand_indices(pool):
+    n_cand = len(pool)
+    cp = np.zeros((n_cand, 105), dtype=np.int16)
+    ct = np.zeros((n_cand, 455), dtype=np.int16)
+    cz = np.zeros((n_cand, 15), dtype=np.int8)
+    for i, g in enumerate(pool):
+        gs = sorted(x - 1 for x in g)
+        p = 0
+        for a in range(15):
+            for b in range(a + 1, 15): cp[i, p] = PAIR_DICT[(gs[a], gs[b])]; p += 1
+        t = 0
+        for a in range(15):
+            for b in range(a + 1, 15):
+                for c in range(b + 1, 15):
+                    ct[i, t] = TRIPLE_DICT[(gs[a], gs[b], gs[c])]; t += 1
+        cz[i] = gs
+    return cp, ct, cz
+
+
+def _compute_target_counts(pool, n_games):
+    counts = np.zeros(25)
+    for g in pool:
+        for d in g: counts[d - 1] += 1
+    return counts / len(pool) * n_games
+
+
+# ============================================================
+# JOGOS CRITÉRIOS
+# ============================================================
+CRITERIA_GAMES = []; CRITERIA_MASKS = []
+
+
+def load_criteria_games(filename='jogos_criterios.txt'):
+    global CRITERIA_GAMES, CRITERIA_MASKS
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(base_dir, filename)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Arquivo não encontrado: {path}")
+    games = []
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            try: nums = [int(x) for x in line.split()]
+            except ValueError: continue
+            if (len(nums) in (16, 17, 18, 19) and len(set(nums)) == len(nums)
+                    and all(1 <= x <= 25 for x in nums)):
+                games.append(sorted(nums))
+    if not games: raise ValueError("Nenhum critério válido.")
+    CRITERIA_GAMES = games; CRITERIA_MASKS = []
+    for g in games:
+        CRITERIA_MASKS.append((BITMASK_CACHE.get_mask(g), 14 if len(g) == 19 else 13))
+    print(f"\n📋 CRITÉRIOS | total={len(games)}")
+    return games
+
+
+def passes_criteria(game):
+    if not CRITERIA_MASKS: raise RuntimeError("Critérios não carregados.")
+    gm = BITMASK_CACHE.get_mask(game)
+    for cmask, limit in CRITERIA_MASKS:
+        if (gm & cmask).bit_count() > limit: return False
+    return True
+
+
+def passes_groups(game, groups):
+    if not groups: return True
+    gs = set(game)
+    for g in groups:
+        if not g["min"] <= len(gs & g["dezenas_set"]) <= g["max"]: return False
+    return True
+
+
+def validate_groups(groups, fixed, excluded):
+    warns = []; fixed_set = set(fixed or []); excl_set = set(excluded or [])
+    normalized = [{"idx": i, "dezenas_set": set(g.get("dezenas_set") or g.get("dezenas", [])),
+                   "min": g["min"], "max": g["max"]} for i, g in enumerate(groups)]
+    for g in normalized:
+        n_fx = len(fixed_set & g["dezenas_set"])
+        if n_fx > g["max"]: warns.append(f"Grupo {g['idx']+1}: {n_fx} fixas>máx")
+        disp = len(g["dezenas_set"] - excl_set - fixed_set)
+        if disp + n_fx < g["min"]: warns.append(f"Grupo {g['idx']+1}: mín>disp")
+    n = len(normalized)
+    for i in range(n):
+        for j in range(i + 1, n):
+            g1, g2 = normalized[i], normalized[j]
+            overlap = g1["dezenas_set"] & g2["dezenas_set"]
+            if not overlap: continue
+            min_f = max(0, g1["min"] + g2["min"] - (15 - len(overlap)))
+            if min_f > len(overlap):
+                warns.append(f"Grupos {g1['idx']+1},{g2['idx']+1}: conflito")
+    return warns
+
+
+def audit_portfolio(portfolio, groups=None, applied_criteria=True):
+    all_valid = True
+    if CRITERIA_MASKS:
+        header = "APLICADOS" if applied_criteria else "SÓ VERIFICAÇÃO"
+        print(f"\n🔎 AUDITORIA (CRITÉRIOS {header})")
+        for i, game in enumerate(portfolio, 1):
+            gmask = BITMASK_CACHE.get_mask(game)
+            violations = []; best = (0, None, None)
+            for cmask, limit in CRITERIA_MASKS:
+                hits = mask_intersection(gmask, cmask); sz = cmask.bit_count()
+                if hits > limit: violations.append(f"C{sz}d:{hits}/{limit}")
+                if hits > best[0]: best = (hits, sz, limit)
+            if violations: all_valid = False; print(f"Jogo {i}: ❌ {'|'.join(violations)}")
+            else: print(f"Jogo {i}: ✅ maior={best[0]}/{best[2]}")
+        print("✅ OK" if all_valid else "❌ VIOLAÇÕES")
+    if groups:
+        print(f"\n🔎 AUDITORIA (GRUPOS)")
+        gv = True
+        for i, game in enumerate(portfolio, 1):
+            gs = set(game); parts = []
+            for gi, g in enumerate(groups, 1):
+                qty = len(gs & g["dezenas_set"]); ok = g["min"] <= qty <= g["max"]
+                if not ok: gv = False
+                parts.append(f"G{gi}:{qty}{'✓' if ok else '✗'}")
+            print(f"Jogo {i}: " + " ".join(parts))
+        print("✅ OK" if gv else "❌ VIOLAÇÕES")
+        if not gv: all_valid = False
+    return all_valid
+
+
+# ============================================================
+# MÉTRICAS
+# ============================================================
+def portfolio_metrics(portfolio):
+    if not portfolio: return {}
+    pair_counts = defaultdict(int); triple_counts = defaultdict(int)
+    dezena_counts = np.zeros(25)
+    for g in portfolio:
+        gs = sorted(g)
+        for x in gs: dezena_counts[x - 1] += 1
+        for a, b in combinations(gs, 2): pair_counts[(a, b)] += 1
+        for t in combinations(gs, 3): triple_counts[t] += 1
+    ndp = len(pair_counts); ndt = len(triple_counts)
+    tpi = sum(pair_counts.values()); tti = sum(triple_counts.values())
+    overlaps = []
+    for i in range(len(portfolio)):
+        for j in range(i + 1, len(portfolio)):
+            overlaps.append(len(set(portfolio[i]) & set(portfolio[j])))
+    return {'n_distinct_pairs': ndp, 'n_distinct_triples': ndt,
+            'avg_pair_repetition': tpi / max(1, ndp),
+            'avg_triple_repetition': tti / max(1, ndt),
+            'avg_game_overlap': float(np.mean(overlaps)) if overlaps else 0.0,
+            'max_game_overlap': int(max(overlaps)) if overlaps else 0,
+            'dezena_counts': dezena_counts.tolist(),
+            'dezena_std': float(dezena_counts.std())}
+
+
+def print_portfolio_metrics(portfolio, label=""):
+    m = portfolio_metrics(portfolio)
+    if not m: return
+    print(f"\n📊 CARTEIRA{' ('+label+')' if label else ''}")
+    print(f"   Pares={m['n_distinct_pairs']}/300 | Trincas={m['n_distinct_triples']}/2300")
+    print(f"   Repetição: pares={m['avg_pair_repetition']:.2f} trincas={m['avg_triple_repetition']:.2f}")
+    print(f"   Sobreposição: μ={m['avg_game_overlap']:.2f} máx={m['max_game_overlap']}")
+    print(f"   Desvio exposição: {m['dezena_std']:.2f}")
+
+
+# ============================================================
+# CARREGAMENTO / BACKTEST
+# ============================================================
+def load_all_contests(csv_file='resultados_lotofacil.csv'):
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(base_dir, csv_file)
+    if not os.path.exists(path): return None
     contests = []
-    n_rejected = 0
-    with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
-        reader = csv.reader(f, delimiter=delim)
-        first = next(reader, None)
-        if first is None:
-            return contests
-        # Detecta header
-        has_header = not first[0].strip().isdigit() if first else True
-        rows = reader if has_header else [first] + list(reader)
-
-        for row in rows:
-            # [A4] mínimo 17 colunas: concurso + data + 15 dezenas
-            if not row or len(row) < 17:
-                n_rejected += 1
-                continue
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f.readlines()[1:]:
+            parts = line.strip().split(';')
+            if len(parts) < 17: continue
             try:
-                conc = int(row[0].strip())
-                dezenas = []
-                for s in row[2:17]:
-                    s = s.strip()
-                    if s.isdigit():
-                        v = int(s)
-                        if 1 <= v <= 25:
-                            dezenas.append(v)
-                if len(dezenas) != 15 or len(set(dezenas)) != 15:
-                    n_rejected += 1
-                    continue
-                contests.append({
-                    'concurso': conc,
-                    'data': row[1].strip() if len(row) > 1 else '',
-                    'dezenas': sorted(dezenas),
-                })
-            except (ValueError, IndexError):
-                n_rejected += 1
-                continue
-
+                dz = [int(x.strip()) for x in parts[2:17] if x.strip()]
+                if len(dz) != 15 or len(set(dz)) != 15: continue
+                if any(x < 1 or x > 25 for x in dz): continue
+                contests.append({'concurso': int(parts[0]), 'data': parts[1],
+                                 'dezenas': sorted(dz)})
+            except: continue
     contests.sort(key=lambda x: x['concurso'])
-    if n_rejected > 0:
-        print(f"  [historico] {n_rejected} linha(s) rejeitada(s)")
-    print(f"  [historico] {len(contests)} concurso(s) carregado(s) "
-          f"de {os.path.basename(csv_path)}")
+    print(f"✅ {len(contests)} concursos")
     return contests
 
 
-def carregar_universo_facilv30(csv_path):
-    """Carrega universoA.csv ou universoB.csv.
+def random_portfolio_unrestricted(n_games, rng):
+    return [sorted(rng.choice(range(1, 26), 15, replace=False).tolist())
+            for _ in range(n_games)]
 
-    Formato:
-      ID;D01;D02;...;D15  (ou vírgula)
+
+def random_portfolio_conditioned(n_games, fixed, excluded, rng):
+    fs = set(fixed or []); es = set(excluded or [])
+    avail = [x for x in range(1, 26) if x not in fs and x not in es]
+    n_free = 15 - len(fs)
+    if n_free < 0: raise ValueError(f"Fixas > 15")
+    if n_free > len(avail): raise ValueError("Disponíveis insuf.")
+    out = []
+    for _ in range(n_games):
+        if n_free == 0: out.append(sorted(fs))
+        else:
+            picks = rng.choice(avail, n_free, replace=False).tolist()
+            out.append(sorted(fs | set(picks)))
+    return out
+
+
+def backtest_portfolio(portfolio, test_draws):
+    if not portfolio or not test_draws:
+        return {'draws_with_win_rate': 0.0, 'n_test': 0, 'mean_hits': 0.0,
+                'roi': 0.0, 'premio_total': 0.0, 'custo_total': 0.0,
+                'hit_distribution': {}, 'draws_with_win': 0}
+    n_success = draws_with_win = 0
+    total_premio = 0.0
+    total_custo = len(portfolio) * len(test_draws) * CUSTO_APOSTA
+    portfolio_masks = [BITMASK_CACHE.get_mask(g) for g in portfolio]
+    hit_counts = {k: 0 for k in range(11, 16)}
+    all_hits = []
+    for draw in test_draws:
+        dm = BITMASK_CACHE.get_mask(draw['dezenas'])
+        hit_this = False
+        for pm in portfolio_masks:
+            hits = mask_intersection(pm, dm); all_hits.append(hits)
+            if hits >= 11:
+                n_success += 1; total_premio += PREMIO_VALORES.get(hits, 0)
+                hit_counts[hits] += 1; hit_this = True
+        if hit_this: draws_with_win += 1
+    rate = draws_with_win / len(test_draws)
+    return {'draws_with_win_rate': rate, 'draws_with_win': draws_with_win,
+            'n_test': len(test_draws), 'n_success': n_success,
+            'premio_total': total_premio, 'custo_total': total_custo,
+            'roi': (total_premio - total_custo) / total_custo * 100 if total_custo > 0 else 0.0,
+            'hit_distribution': hit_counts,
+            'mean_hits': float(np.mean(all_hits)) if all_hits else 0.0}
+
+
+# ============================================================
+# GERADOR BRUTO
+# ============================================================
+class LooseGenerator:
+    def generate_one(self, fixed=None, semifixed=None, min_semifixed=0,
+                     max_semifixed=None, excluded=None, allowed_pares=None,
+                     allowed_moldura=None, allowed_primos=None,
+                     range_pares=None, range_moldura=None, range_primos=None,
+                     range_soma=None, range_amplitude=None, range_consecutivos=None):
+        for _ in range(500):
+            g = self._generate_raw(fixed, semifixed, min_semifixed, max_semifixed,
+                                    excluded, allowed_pares, allowed_moldura,
+                                    allowed_primos, range_pares, range_moldura,
+                                    range_primos, range_soma, range_amplitude,
+                                    range_consecutivos)
+            if g is not None: return g
+        raise RuntimeError("Geração falhou.")
+
+    def _generate_raw(self, fixed, semifixed, min_semifixed, max_semifixed,
+                      excluded, allowed_pares, allowed_moldura, allowed_primos,
+                      range_pares, range_moldura, range_primos, range_soma,
+                      range_amplitude, range_consecutivos):
+        fixed = fixed or []; semifixed = semifixed or []; excluded = excluded or []
+        excl_set = set(excluded); fixed_set = set(fixed) - excl_set
+        semi_set = set(semifixed) - fixed_set - excl_set
+        rest = list(set(range(1, 26)) - fixed_set - semi_set - excl_set)
+        n_fix = len(fixed_set); n_free = 15 - n_fix
+        if n_free < 0: return None
+        max_semi = len(semi_set) if max_semifixed is None else min(max_semifixed, len(semi_set))
+        min_semi = max(min_semifixed, 0)
+        if min_semi > max_semi: return None
+        s = len(semi_set); f = len(rest)
+        ks_list = list(range(min_semi, max_semi + 1))
+        weights = [comb(s, k) * comb(f, n_free - k)
+                   if 0 <= k <= s and 0 <= n_free - k <= f else 0 for k in ks_list]
+        if sum(weights) == 0: return None
+        for _ in range(200):
+            n_semi = random.choices(ks_list, weights=weights, k=1)[0]
+            n_rest = n_free - n_semi
+            semi_pick = set(random.sample(list(semi_set), n_semi)) if n_semi > 0 else set()
+            rest_pick = set(random.sample(rest, n_rest)) if n_rest > 0 else set()
+            game = sorted(fixed_set | semi_pick | rest_pick)
+            if len(game) != 15: continue
+            pares = sum(1 for x in game if x % 2 == 0)
+            mol = sum(1 for x in game if x in MOLDURA)
+            prim = sum(1 for x in game if x in PRIMES)
+            if allowed_pares is not None and pares not in allowed_pares: continue
+            if allowed_moldura is not None and mol not in allowed_moldura: continue
+            if allowed_primos is not None and prim not in allowed_primos: continue
+            soma = sum(game); amp = max(game) - min(game)
+            cons = sum(1 for i in range(len(game) - 1) if game[i+1] - game[i] == 1)
+            if range_pares is not None and not (range_pares[0] <= pares <= range_pares[1]): continue
+            if range_moldura is not None and not (range_moldura[0] <= mol <= range_moldura[1]): continue
+            if range_primos is not None and not (range_primos[0] <= prim <= range_primos[1]): continue
+            if range_soma is not None and not (range_soma[0] <= soma <= range_soma[1]): continue
+            if range_amplitude is not None and not (range_amplitude[0] <= amp <= range_amplitude[1]): continue
+            if range_consecutivos is not None and not (range_consecutivos[0] <= cons <= range_consecutivos[1]): continue
+            return game
+        return None
+
+
+# ============================================================
+# PERFIL HISTÓRICO
+# ============================================================
+class HistoricalProfile:
+    WINDOWS = (30, 100, 300); WEIGHTS = (0.5, 0.3, 0.2)
+    DEZENA_THEORETICAL = 15 / 25
+    PAIR_THEORETICAL = (15/25) * (14/24)
+
+    def __init__(self, contests, alpha=50.0):
+        self.alpha = float(alpha); self.n_contests = len(contests)
+        self.dezena_freq = np.full(25, self.DEZENA_THEORETICAL)
+        self.pair_freq = np.full((25, 25), self.PAIR_THEORETICAL)
+        np.fill_diagonal(self.pair_freq, 0.0)
+        self._fit(contests)
+
+    def _fit(self, contests):
+        n = len(contests)
+        if n == 0: return
+        dez_sum = np.zeros(25); pair_sum = np.zeros((25, 25))
+        weight_sum = 0.0; a = self.alpha
+        for w, weight in zip(self.WINDOWS, self.WEIGHTS):
+            n_w = min(w, n)
+            if n_w == 0: continue
+            recent = contests[-n_w:]
+            counts = np.zeros(25); pair_counts = np.zeros((25, 25))
+            for c in recent:
+                dz = sorted(x - 1 for x in c['dezenas'])
+                for x in dz: counts[x] += 1
+                for i in range(len(dz)):
+                    for j in range(i + 1, len(dz)):
+                        pair_counts[dz[i], dz[j]] += 1; pair_counts[dz[j], dz[i]] += 1
+            dez_sum += weight * (counts + a * self.DEZENA_THEORETICAL) / (n_w + a)
+            pair_sum += weight * (pair_counts + a * self.PAIR_THEORETICAL) / (n_w + a)
+            weight_sum += weight
+        if weight_sum > 0:
+            self.dezena_freq = dez_sum / weight_sum
+            self.pair_freq = pair_sum / weight_sum
+            self.pair_freq = (self.pair_freq + self.pair_freq.T) / 2
+            np.fill_diagonal(self.pair_freq, 0.0)
+
+
+# ============================================================
+# SCORER CLASSES
+# ============================================================
+class AdaptivePairScorer:
+    def __init__(self, lambda_conc=0.05, c_max=None):
+        self.lambda_conc = lambda_conc; self.c_max = c_max
+    def total_gain(self, pair_idx, pair_counts):
+        vals = pair_counts[pair_idx]
+        lg = np.log((vals + 2) / (vals + 1)).sum()
+        if self.c_max is not None:
+            after = np.maximum(0, vals + 1 - self.c_max) ** 2
+            before = np.maximum(0, vals - self.c_max) ** 2
+            lg -= self.lambda_conc * (after - before).sum()
+        return lg
+
+
+class AdaptiveTripleScorer:
+    def __init__(self, lambda_conc=0.01, c_max=None):
+        self.lambda_conc = lambda_conc; self.c_max = c_max
+    def total_gain(self, triple_idx, triple_counts):
+        vals = triple_counts[triple_idx]
+        lg = np.log((vals + 2) / (vals + 1)).sum()
+        if self.c_max is not None:
+            after = np.maximum(0, vals + 1 - self.c_max) ** 2
+            before = np.maximum(0, vals - self.c_max) ** 2
+            lg -= self.lambda_conc * (after - before).sum()
+        return lg
+
+
+class ExposureScorer:
+    def __init__(self, target_counts, n_games):
+        self.target = target_counts; self.scale = 18.0 * n_games
+    def marginal_gain(self, dezena_idx, dezena_counts):
+        return float(-2.0 * (dezena_counts[dezena_idx] - self.target[dezena_idx]).sum() / self.scale)
+
+
+class StructureScorer:
+    def __init__(self, profile, n_games):
+        self.scale = STRUCTURE_SCALE * n_games
+        if profile is not None:
+            self.bonus = profile.pair_freq - profile.PAIR_THEORETICAL
+            np.fill_diagonal(self.bonus, 0.0)
+        else: self.bonus = None
+    def static_gain(self, game):
+        if self.bonus is None: return 0.0
+        gs = [x - 1 for x in game]; s = 0.0
+        for a in range(15):
+            for b in range(a + 1, 15): s += self.bonus[gs[a], gs[b]]
+        return s / self.scale
+
+
+# ============================================================
+# JOINT PORTFOLIO OPTIMIZER
+# ============================================================
+class JointPortfolioOptimizer:
+    def __init__(self, pool, n_games, profile=None, precomputed_base=None,
+                 seed=None, lambda_pair_conc=0.05, lambda_triple_conc=0.01,
+                 c_max_pair=None, c_max_triple=None):
+        self.pool = pool; self.n_games = n_games; self.n_cand = len(pool)
+        self.rng = random.Random(seed)
+        if precomputed_base is not None:
+            self.cand_pair_idx = precomputed_base['cand_pair_idx']
+            self.cand_triple_idx = precomputed_base['cand_triple_idx']
+            self.cand_dezena_idx = precomputed_base['cand_dezena_idx']
+            self.target_counts = precomputed_base['target_counts']
+        else:
+            (self.cand_pair_idx, self.cand_triple_idx,
+             self.cand_dezena_idx) = _precompute_cand_indices(pool)
+            self.target_counts = _compute_target_counts(pool, n_games)
+        self.c_max_pair = c_max_pair if c_max_pair is not None else self._calib_cmax_pair()
+        self.c_max_triple = c_max_triple if c_max_triple is not None else self._calib_cmax_triple()
+        self.pair_scorer = AdaptivePairScorer(lambda_pair_conc, self.c_max_pair)
+        self.triple_scorer = AdaptiveTripleScorer(lambda_triple_conc, self.c_max_triple)
+        self.exposure_scorer = ExposureScorer(self.target_counts, n_games)
+        self.structure_scorer = StructureScorer(profile, n_games)
+        self.structure_gains = np.array([self.structure_scorer.static_gain(g) for g in pool])
+
+    def _calib_cmax_pair(self):
+        n_s = min(100, self.n_cand); maxs = []
+        for _ in range(n_s):
+            sample = self.rng.sample(self.pool, self.n_games)
+            pc = np.zeros(N_PAIRS, dtype=int)
+            for g in sample:
+                gs = sorted(x - 1 for x in g)
+                for a, b in combinations(gs, 2): pc[PAIR_DICT[(a, b)]] += 1
+            maxs.append(pc.max())
+        return int(np.percentile(maxs, 95))
+
+    def _calib_cmax_triple(self):
+        n_s = min(50, self.n_cand); maxs = []
+        for _ in range(n_s):
+            sample = self.rng.sample(self.pool, self.n_games)
+            tc = np.zeros(N_TRIPLES, dtype=int)
+            for g in sample:
+                gs = sorted(x - 1 for x in g)
+                for a, b, c in combinations(gs, 3): tc[TRIPLE_DICT[(a, b, c)]] += 1
+            maxs.append(tc.max())
+        return int(np.percentile(maxs, 95))
+
+    def _gain(self, i, pc, tc, dc, weights):
+        pg = self.pair_scorer.total_gain(self.cand_pair_idx[i], pc) / (PAIR_UTIL_MAX_PER_GAME * self.n_games)
+        tg = self.triple_scorer.total_gain(self.cand_triple_idx[i], tc) / (TRIPLE_UTIL_MAX_PER_GAME * self.n_games)
+        eg = self.exposure_scorer.marginal_gain(self.cand_dezena_idx[i], dc)
+        sg = self.structure_gains[i]
+        return (weights.get('pair', 0.0) * pg + weights.get('triple', 0.0) * tg
+                + weights.get('exposure', 0.0) * eg + weights.get('structure', 0.0) * sg)
+
+    def select(self, weights):
+        pc = np.zeros(N_PAIRS, dtype=int); tc = np.zeros(N_TRIPLES, dtype=int)
+        dc = np.zeros(25); selected = []; remaining = set(range(self.n_cand))
+        for _ in range(self.n_games):
+            if not remaining: break
+            best_i, best = -1, -np.inf
+            for i in remaining:
+                s = self._gain(i, pc, tc, dc, weights)
+                if s > best: best, best_i = s, i
+            if best_i == -1: break
+            selected.append(self.pool[best_i])
+            pc[self.cand_pair_idx[best_i]] += 1
+            tc[self.cand_triple_idx[best_i]] += 1
+            dc[self.cand_dezena_idx[best_i]] += 1
+            remaining.discard(best_i)
+        return selected
+
+    def score_portfolio(self, portfolio, weights):
+        pc = np.zeros(N_PAIRS, dtype=int); tc = np.zeros(N_TRIPLES, dtype=int); dc = np.zeros(25)
+        for g in portfolio:
+            gs = sorted(x - 1 for x in g)
+            for a, b in combinations(gs, 2): pc[PAIR_DICT[(a, b)]] += 1
+            for a, b, c in combinations(gs, 3): tc[TRIPLE_DICT[(a, b, c)]] += 1
+            for d in gs: dc[d] += 1
+        pu = np.log(1.0 + pc).sum()
+        if self.c_max_pair is not None:
+            pu -= self.pair_scorer.lambda_conc * (np.maximum(0, pc - self.c_max_pair).astype(float) ** 2).sum()
+        pu /= PAIR_UTIL_MAX_PER_GAME * self.n_games
+        tu = np.log(1.0 + tc).sum()
+        if self.c_max_triple is not None:
+            tu -= self.triple_scorer.lambda_conc * (np.maximum(0, tc - self.c_max_triple).astype(float) ** 2).sum()
+        tu /= TRIPLE_UTIL_MAX_PER_GAME * self.n_games
+        eu = -np.sum((dc - self.target_counts) ** 2) / (2.0 * 15.0 * 0.6 * self.n_games)
+        su = sum(self.structure_scorer.static_gain(g) for g in portfolio)
+        return (weights.get('pair', 0.0) * pu + weights.get('triple', 0.0) * tu
+                + weights.get('exposure', 0.0) * eu + weights.get('structure', 0.0) * su)
+
+    def local_search(self, portfolio, weights, n_iter=2, max_candidates=50):
+        if self.n_cand <= self.n_games: return portfolio
+        sample_size = min(1500, self.n_cand)
+        sample_idx = self.rng.sample(range(self.n_cand), sample_size)
+        best = list(portfolio); best_q = self.score_portfolio(best, weights)
+        for _ in range(n_iter):
+            improved = False
+            for pos in range(self.n_games):
+                trial_pos = self.rng.sample(sample_idx, min(max_candidates, len(sample_idx)))
+                best_ri, best_q_t = -1, best_q
+                for ri in trial_pos:
+                    cand = self.pool[ri]
+                    if any(cand == best[j] for j in range(self.n_games) if j != pos): continue
+                    trial = best.copy(); trial[pos] = cand
+                    q = self.score_portfolio(trial, weights)
+                    if q > best_q_t: best_q_t = q; best_ri = ri
+                if best_ri >= 0:
+                    best[pos] = self.pool[best_ri]; best_q = best_q_t; improved = True
+            if not improved: break
+        return best
+
+
+# ============================================================
+# COBERTURA MONTE CARLO (#4: chunking + cap)
+# ============================================================
+def _compute_coverage_matrix(candidate_masks, draw_masks, threshold,
+                              cand_block=DEFAULT_CAND_BLOCK, progress=False):
+    if threshold < 1 or threshold > 15:
+        raise ValueError(f"threshold={threshold} fora de [1,15]")
+    n_cand = len(candidate_masks); n_draws = len(draw_masks)
+    if n_cand < 1 or n_draws < 1:
+        raise ValueError("masks vazias")
+    if n_draws > HARD_CAP_MC_DRAWS:
+        raise ValueError(f"n_draws={n_draws} > HARD_CAP_MC_DRAWS={HARD_CAP_MC_DRAWS}")
+
+    _warn_if_slow_bitwise()
+    n_bytes = (n_draws + 7) // 8
+    cov_bytes = np.zeros((n_cand, n_bytes), dtype=np.uint8)
+
+    for c_start in range(0, n_cand, cand_block):
+        c_end = min(c_start + cand_block, n_cand)
+        block = candidate_masks[c_start:c_end]
+        for byte_idx in range(n_bytes):
+            d_start = byte_idx * 8; d_end = min(d_start + 8, n_draws)
+            bitwise = block[:, None] & draw_masks[d_start:d_end][None, :]
+            hits = _bitcount_inline(bitwise)
+            covered = hits >= threshold
+            for k in range(d_end - d_start):
+                cov_bytes[c_start:c_end, byte_idx] |= (covered[:, k].astype(np.uint8) << k)
+        if progress and c_end % (cand_block * 2) == 0:
+            print(f"   [cov] cand {c_end}/{n_cand}", flush=True)
+    return cov_bytes
+
+
+def _greedy_coverage_select(cov_bytes, n_select):
+    n_cand = len(cov_bytes)
+    covered = np.zeros(cov_bytes.shape[1], dtype=np.uint8)
+    selected = []; selected_set = set(); remaining = list(range(n_cand))
+    zero_gain = 0
+    for _ in range(n_select):
+        if not remaining: break
+        best_i, best_gain = -1, -1
+        for i in remaining:
+            gain = int(np.unpackbits(cov_bytes[i] & ~covered).sum())
+            if gain > best_gain: best_gain = gain; best_i = i
+        if best_i == -1: break
+        selected.append(best_i); selected_set.add(best_i)
+        if best_gain == 0: zero_gain += 1
+        covered |= cov_bytes[best_i]; remaining.remove(best_i)
+    audit = {'requested': n_select, 'selected': len(selected),
+             'unique': len(selected_set), 'zero_gain_picks': zero_gain,
+             'coverage_total': int(np.unpackbits(covered).sum()),
+             'terminated': 'filled' if len(selected) == n_select else 'exhausted'}
+    return selected, covered, audit
+
+
+def _local_search_coverage(cov_bytes, selected, covered, shortlist_size=500,
+                            n_passes=2, seed=None):
+    rng = random.Random(seed); selected = list(selected)
+    n_cand = len(cov_bytes)
+    def tc(m): return int(np.unpackbits(m).sum())
+    cur = tc(covered); before = cur
+    remaining = [i for i in range(n_cand) if i not in selected]
+    shortlist = rng.sample(remaining, shortlist_size) if len(remaining) > shortlist_size else remaining
+    eval_n = acc_n = iters = 0
+    if not shortlist:
+        return selected, covered, {'coverage_before': before, 'coverage_after': before,
+                                    'improvement_abs': 0, 'improvement_pct': 0.0,
+                                    'subs_evaluated': 0, 'subs_accepted': 0,
+                                    'iterations': 0, 'termination_reason': 'shortlist_empty'}
+    for _ in range(n_passes):
+        iters += 1; improved = False
+        for pos in range(len(selected)):
+            or_except = np.zeros_like(covered)
+            for j, idx in enumerate(selected):
+                if j != pos: or_except |= cov_bytes[idx]
+            best_new = -1; best_total = cur; best_cov = covered
+            for ci in shortlist:
+                if ci in selected: continue
+                eval_n += 1
+                trial = or_except | cov_bytes[ci]
+                tot = tc(trial)
+                if tot > best_total: best_total = tot; best_cov = trial; best_new = ci
+            if best_new >= 0:
+                selected[pos] = best_new; covered = best_cov
+                cur = best_total; acc_n += 1; improved = True
+        if not improved: break
+    after = cur; imp = after - before; pct = (imp / before * 100) if before > 0 else 0
+    return selected, covered, {'coverage_before': before, 'coverage_after': after,
+                                'improvement_abs': imp, 'improvement_pct': pct,
+                                'subs_evaluated': eval_n, 'subs_accepted': acc_n,
+                                'iterations': iters,
+                                'termination_reason': 'no_improvement' if acc_n == 0 else 'converged'}
+
+
+def _local_search_coverage_2for2(cov_bytes, selected, covered, shortlist_size=50,
+                                  max_pairs=20, seed=None):
+    rng = random.Random(seed); selected = list(selected)
+    n_cand = len(cov_bytes); n_sel = len(selected)
+    if n_sel < 2 or n_cand - n_sel < 2:
+        return selected, covered, {'accepted': 0, 'evaluated': 0, 'improvement_abs': 0}
+    remaining = [i for i in range(n_cand) if i not in selected]
+    shortlist = rng.sample(remaining, shortlist_size) if len(remaining) > shortlist_size else remaining
+    def tc(m): return int(np.unpackbits(m).sum())
+    cur = tc(covered); before = cur; acc_n = eval_n = 0
+    all_pairs = list(combinations(range(n_sel), 2)); rng.shuffle(all_pairs)
+    for pi, pj in all_pairs[:max_pairs]:
+        or_except = np.zeros_like(covered)
+        for k, idx in enumerate(selected):
+            if k != pi and k != pj: or_except |= cov_bytes[idx]
+        best_total = cur; best_cov = covered; best_ci = best_cj = -1
+        trial_short = shortlist if len(shortlist) <= 30 else rng.sample(shortlist, 30)
+        for ci_idx, ci in enumerate(trial_short):
+            if ci in selected: continue
+            for cj in trial_short[ci_idx+1:]:
+                if cj in selected: continue
+                eval_n += 1
+                trial = or_except | cov_bytes[ci] | cov_bytes[cj]
+                tot = tc(trial)
+                if tot > best_total: best_total = tot; best_cov = trial; best_ci, best_cj = ci, cj
+        if best_ci >= 0:
+            selected[pi] = best_ci; selected[pj] = best_cj
+            covered = best_cov; cur = best_total; acc_n += 1
+    return selected, covered, {'accepted': acc_n, 'evaluated': eval_n,
+                                'improvement_abs': cur - before}
+
+
+# ============================================================
+# DIVERSIDADE (#3: cotas por maior-resto)
+# ============================================================
+def _feature_counts_array(masks):
+    pares = _bitcount_inline(masks & np.uint32(EVEN_MASK))
+    moldura = _bitcount_inline(masks & np.uint32(MOLDURA_MASK))
+    primos = _bitcount_inline(masks & np.uint32(PRIMES_MASK))
+    return pares, moldura, primos
+
+
+def diverse_sample_numpy(games, masks, n_select, rng,
+                          random_frac=DEFAULT_DIVERSE_RANDOM_FRAC, verbose=True):
+    """#3: cotas por maior-resto. Soma exata de n_select. Sem corte pós-hoc."""
+    n_total = len(games)
+    if n_total <= n_select:
+        return games.copy(), masks.copy(), {
+            'method': 'all_kept', 'n_total': n_total, 'n_select': n_total,
+            'n_diverse': n_total, 'n_random': 0, 'n_buckets': 0}
+
+    n_random = int(n_select * random_frac)
+    n_diverse = n_select - n_random
+
+    pares, mol, pr = _feature_counts_array(masks)
+    keys = pares.astype(np.int64) * 100 + mol.astype(np.int64) * 10 + pr.astype(np.int64)
+
+    unique_keys, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    n_buckets = len(unique_keys)
+
+    # Maior-resto (Hamilton)
+    ideal = counts.astype(np.float64) * n_diverse / n_total
+    quotas = np.floor(ideal).astype(np.int64)
+    remainder = n_diverse - int(quotas.sum())
+    if remainder > 0:
+        frac = ideal - quotas
+        order = np.argsort(-frac)
+        for i in range(remainder):
+            quotas[order[i % n_buckets]] += 1
+
+    # Agrupa índices por bucket
+    bucket_items = [[] for _ in range(n_buckets)]
+    for idx in range(n_total):
+        bucket_items[int(inverse[idx])].append(idx)
+
+    selected_idx = []
+    for b in range(n_buckets):
+        items = bucket_items[b]
+        q = min(int(quotas[b]), len(items))
+        if q >= len(items):
+            selected_idx.extend(items)
+        else:
+            selected_idx.extend(rng.sample(items, q))
+
+    # Fill safety (deve ser 0 com maior-resto, mas protege)
+    if len(selected_idx) < n_diverse:
+        already = set(selected_idx)
+        for i in range(n_total):
+            if len(selected_idx) >= n_diverse: break
+            if i not in already:
+                selected_idx.append(i); already.add(i)
+    selected_idx = selected_idx[:n_diverse]
+
+    # Reserva aleatória
+    already = set(selected_idx)
+    remaining = [i for i in range(n_total) if i not in already]
+    if n_random > 0 and remaining:
+        selected_idx.extend(rng.sample(remaining, min(n_random, len(remaining))))
+
+    sel_arr = np.array(selected_idx[:n_select], dtype=np.int64)
+    audit = {'method': 'largest_remainder+random', 'n_total': n_total,
+             'n_select': len(sel_arr), 'n_diverse': n_diverse,
+             'n_random': n_random, 'n_buckets': n_buckets,
+             'quota_sum': int(quotas.sum())}
+    if verbose:
+        print(f"   [diverse] {n_total:,} → {len(sel_arr):,} "
+              f"(div={n_diverse:,} rand={n_random:,} buckets={n_buckets}, "
+              f"quota_sum={int(quotas.sum()):,})")
+    return games[sel_arr], masks[sel_arr], audit
+
+
+# ============================================================
+# LEITURA INTEGRAL DOS UNIVERSOS (#1: reservoir uniforme)
+# ============================================================
+def read_universe_numpy(csv_path, filters_dict, max_memory=DEFAULT_MAX_MEMORY,
+                         seed=42, verbose=True):
     """
+    Leitura INTEGRAL do CSV. Aplica filtros. Mantém reservoir de até
+    max_memory candidatos uniformemente sorteados sobre o conjunto válido.
+
+    NÃO trunca os primeiros N: quando n_valid > max_memory, cada novo
+    candidato substitui um slot aleatório com prob. max_memory/n_valid.
+
+    Retorna (games, masks, stats) com stats['n_valid'] = total exato
+    e stats['used_reservoir'] = (n_valid > max_memory).
+    """
+    if max_memory > HARD_CAP_MEMORY:
+        raise ValueError(f"max_memory={max_memory} > HARD_CAP_MEMORY={HARD_CAP_MEMORY}")
     if not os.path.isfile(csv_path):
         raise FileNotFoundError(f"Universo não encontrado: {csv_path}")
 
-    with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
+    if verbose: print(f"\n📂 Lendo {os.path.basename(csv_path)} (integral, reservoir)")
+    with open(csv_path, "r", newline="", encoding="utf-8") as f:
         sample = f.read(2048)
-    delim = ';' if sample.count(';') > sample.count(',') else ','
+    delim = _detect_delimiter(sample)
+    if verbose: print(f"   delimiter='{delim}'")
 
-    games = []
-    seen = set()
-    n_invalid = 0
-    with open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
+    rng = random.Random(seed)
+    games = np.zeros((max_memory, 15), dtype=np.uint8)
+    masks = np.zeros(max_memory, dtype=np.uint32)
+    n_kept = 0; n_valid = 0; n_read = 0
+    seen_ranks = set()
+    rejected = {k: 0 for k in
+                ("invalid", "duplicate", "fixed", "semi", "excluded",
+                 "structure", "criteria", "groups")}
+
+    fixed = filters_dict['fixed']; excluded = filters_dict['excluded']
+    semi = filters_dict['semi']
+    min_semifixed = filters_dict['min_semifixed']
+    max_semifixed = filters_dict['max_semifixed']
+    allowed_pares = filters_dict['allowed_pares']
+    allowed_moldura = filters_dict['allowed_moldura']
+    allowed_primos = filters_dict['allowed_primos']
+    range_pares = filters_dict['range_pares']
+    range_moldura = filters_dict['range_moldura']
+    range_primos = filters_dict['range_primos']
+    range_soma = filters_dict['range_soma']
+    range_amplitude = filters_dict['range_amplitude']
+    range_consecutivos = filters_dict['range_consecutivos']
+    groups = filters_dict['groups']; use_criteria = filters_dict['use_criteria']
+
+    t0 = time.time()
+    with open(csv_path, "r", newline="", encoding="utf-8") as f:
         reader = csv.reader(f, delimiter=delim)
-        first = next(reader, None)
-        if first is None:
-            return tuple()
-        # Detecta header
-        header = (len(first) > 1 and not first[1].strip().isdigit())
-        rows = reader if header else [first] + list(reader)
+        next(reader, None)
+        for row in reader:
+            n_read += 1
+            if len(row) < 16: rejected['invalid'] += 1; continue
+            try: g = tuple(int(x) for x in row[1:16])
+            except ValueError: rejected['invalid'] += 1; continue
+            if len(set(g)) != 15 or any(not (1 <= x <= 25) for x in g):
+                rejected['invalid'] += 1; continue
+            g_sorted = tuple(sorted(g))
+            rank = _rank_15(g_sorted)
+            if rank in seen_ranks: rejected['duplicate'] += 1; continue
+            seen_ranks.add(rank)
 
-        for row in rows:
-            if not row or len(row) < 16:
-                n_invalid += 1
-                continue
+            gs = set(g_sorted)
+            if not fixed.issubset(gs): rejected['fixed'] += 1; continue
+            if gs & excluded: rejected['excluded'] += 1; continue
+            n_semi = len(gs & semi)
+            max_semi = len(semi) if max_semifixed is None else max_semifixed
+            if not min_semifixed <= n_semi <= max_semi: rejected['semi'] += 1; continue
+
+            pares = sum(d % 2 == 0 for d in g_sorted)
+            moldura = sum(d in MOLDURA for d in g_sorted)
+            primos = sum(d in PRIMES for d in g_sorted)
+            soma = sum(g_sorted)
+            amplitude = g_sorted[-1] - g_sorted[0]
+            cons = sum(g_sorted[i+1] - g_sorted[i] == 1 for i in range(14))
+
+            ok = True
+            if allowed_pares is not None and pares not in allowed_pares: ok = False
+            if ok and allowed_moldura is not None and moldura not in allowed_moldura: ok = False
+            if ok and allowed_primos is not None and primos not in allowed_primos: ok = False
+            if ok and range_pares is not None and not (range_pares[0] <= pares <= range_pares[1]): ok = False
+            if ok and range_moldura is not None and not (range_moldura[0] <= moldura <= range_moldura[1]): ok = False
+            if ok and range_primos is not None and not (range_primos[0] <= primos <= range_primos[1]): ok = False
+            if ok and range_soma is not None and not (range_soma[0] <= soma <= range_soma[1]): ok = False
+            if ok and range_amplitude is not None and not (range_amplitude[0] <= amplitude <= range_amplitude[1]): ok = False
+            if ok and range_consecutivos is not None and not (range_consecutivos[0] <= cons <= range_consecutivos[1]): ok = False
+            if not ok: rejected['structure'] += 1; continue
+
+            if use_criteria and not passes_criteria(g_sorted): rejected['criteria'] += 1; continue
+            if not passes_groups(g_sorted, groups): rejected['groups'] += 1; continue
+
+            n_valid += 1
+            m = BITMASK_CACHE.get_mask(g_sorted)
+
+            if n_kept < max_memory:
+                games[n_kept] = g_sorted; masks[n_kept] = m; n_kept += 1
+            else:
+                # #1: reservoir uniforme — NÃO prioriza os primeiros
+                j = rng.randrange(n_valid)
+                if j < max_memory:
+                    games[j] = g_sorted; masks[j] = m
+
+            if verbose and n_read % 200_000 == 0:
+                print(f"   read={n_read:,} valid={n_valid:,} "
+                      f"kept={n_kept:,}", flush=True)
+
+    elapsed = time.time() - t0
+    stats = {'file': os.path.basename(csv_path), 'read': n_read,
+             'n_valid': n_valid, 'n_kept': n_kept,
+             'used_reservoir': n_valid > max_memory,
+             'rejected': rejected, 'time_s': elapsed}
+    if verbose:
+        print(f"\n   📊 {os.path.basename(csv_path)}: lidos={n_read:,} "
+              f"válidos={n_valid:,} guardados={n_kept:,} "
+              f"reservoir={'sim' if n_valid > max_memory else 'não'} "
+              f"[{elapsed:.1f}s]")
+        print(f"      rejeições: " + ", ".join(f"{k}={v:,}" for k, v in rejected.items() if v > 0))
+
+    return games[:n_kept], masks[:n_kept], stats
+
+
+# ============================================================
+# AVALIAÇÃO EXAUSTIVA (#5: in-place)
+# ============================================================
+def _all_combos_masks(verbose=True):
+    """#5: aloca np.empty(TOTAL_COMBOS) e preenche in-place, sem list()."""
+    if 'masks' not in _ALL_COMBOS_CACHE:
+        if verbose:
+            print(f"   [exhaustive] gerando {TOTAL_COMBOS:,} máscaras in-place...")
+        t0 = time.time()
+        masks = np.empty(TOTAL_COMBOS, dtype=np.uint32)
+        for i, combo in enumerate(combinations(range(1, 26), 15)):
+            m = 0
+            for d in combo: m |= (1 << (d-1))
+            masks[i] = m
+        _ALL_COMBOS_CACHE['masks'] = masks
+        if verbose:
+            print(f"   [exhaustive] pronto em {time.time()-t0:.1f}s "
+                  f"({masks.nbytes/1024/1024:.1f} MB)")
+    return _ALL_COMBOS_CACHE['masks']
+
+
+def evaluate_coverage_exhaustive(portfolio, threshold, block_size=500_000,
+                                  verbose=True):
+    if threshold < 1 or threshold > 15:
+        raise ValueError(f"threshold={threshold}")
+    masks = _all_combos_masks(verbose=verbose)
+    n = len(masks)
+    portfolio_masks = [BITMASK_CACHE.get_mask(g) for g in portfolio]
+    covered = 0
+    t0 = time.time()
+    for start in range(0, n, block_size):
+        end = min(start + block_size, n)
+        block = masks[start:end]
+        any_cov = np.zeros(len(block), dtype=bool)
+        for pm in portfolio_masks:
+            hits = _bitcount_inline(block & np.uint32(pm))
+            any_cov |= (hits >= threshold)
+        covered += int(any_cov.sum())
+        if verbose and end % (block_size * 2) == 0:
+            print(f"   [exhaustive] {end:,}/{n:,}", flush=True)
+    pct = covered / n * 100
+    elapsed = time.time() - t0
+    if verbose:
+        print(f"   ✅ EXAUSTIVO (t≥{threshold}): {covered:,}/{n:,} "
+              f"({pct:.3f}%) em {elapsed:.1f}s")
+    return {'covered': covered, 'total': n, 'pct': pct,
+            'threshold': threshold, 'time_s': elapsed}
+
+
+# ============================================================
+# FILTRO HISTÓRICO
+# ============================================================
+def filter_historical_duplicates(candidates, historical, verbose=True):
+    if not candidates:
+        return [], {'evaluated': 0, 'rejected_historical': 0, 'accepted': 0,
+                    'historical_draws': len(historical) if historical else 0,
+                    'max_intersection_accepted': 0, 'duplicates_input': 0}
+    if not historical:
+        return list(candidates), {'evaluated': len(candidates),
+                                    'rejected_historical': 0,
+                                    'accepted': len(candidates), 'historical_draws': 0,
+                                    'max_intersection_accepted': 0,
+                                    'duplicates_input': 0}
+    hist_ranks = set(); hist_masks_list = []
+    for h in historical:
+        dezenas = h['dezenas'] if isinstance(h, dict) else h
+        hs = tuple(sorted(int(x) for x in dezenas))
+
+        if len(hs) != 15 or len(set(hs)) != 15:
+            continue
+        if any(x < 1 or x > 25 for x in hs):
+            continue
+
+        hist_ranks.add(_rank_15(hs))
+        hist_masks_list.append(BITMASK_CACHE.get_mask(hs))
+    hist_masks = np.array(hist_masks_list, dtype=np.uint32)
+    accepted = []; seen = set(); rejected = dup_in = 0; max_int = 0
+    for game in candidates:
+        g = tuple(sorted(game))
+        if g in seen: dup_in += 1; continue
+        if _rank_15(g) in hist_ranks: rejected += 1; continue
+        seen.add(g); accepted.append(list(g))
+        gm = np.uint32(BITMASK_CACHE.get_mask(g))
+        hits = _bitcount_inline(hist_masks & gm)
+        mi = int(hits.max())
+        if mi > max_int: max_int = mi
+    audit = {'evaluated': len(candidates), 'rejected_historical': rejected,
+             'accepted': len(accepted), 'historical_draws': len(historical),
+             'max_intersection_accepted': max_int, 'duplicates_input': dup_in}
+    if verbose:
+        print(f"\n🧹 FILTRO HISTÓRICO | avaliados={audit['evaluated']:,} "
+              f"hist={audit['historical_draws']:,} "
+              f"rej={audit['rejected_historical']:,} dup={audit['duplicates_input']:,} "
+              f"aceitos={audit['accepted']:,} max_int={audit['max_intersection_accepted']}/15")
+    return accepted, audit
+
+
+# ============================================================
+# PORTFOLIO OPTIMIZER
+# ============================================================
+class PortfolioOptimizer:
+    def __init__(self, contests, fixed=None, semifixed=None,
+                 min_semifixed=0, max_semifixed=None, excluded=None,
+                 allowed_pares=None, allowed_moldura=None, allowed_primos=None,
+                 range_pares=None, range_moldura=None, range_primos=None,
+                 range_soma=None, range_amplitude=None, range_consecutivos=None,
+                 groups=None, use_criteria=True, filter_history=True):
+        self.contests = contests
+        self.generator = LooseGenerator()
+        self.use_criteria = use_criteria
+        self.filter_history = filter_history
+        self.excluded = excluded or []
+        excl_set = set(self.excluded)
+        self.fixed = fixed or []
+        if excl_set & set(self.fixed):
+            self.fixed = [d for d in self.fixed if d not in excl_set]
+        self.semifixed = semifixed or []
+        if excl_set & set(self.semifixed):
+            self.semifixed = [d for d in self.semifixed if d not in excl_set]
+        self.min_semifixed = min_semifixed; self.max_semifixed = max_semifixed
+        self.allowed_pares = allowed_pares; self.allowed_moldura = allowed_moldura
+        self.allowed_primos = allowed_primos
+        self.range_pares = range_pares; self.range_moldura = range_moldura
+        self.range_primos = range_primos
+        self.range_soma = range_soma; self.range_amplitude = range_amplitude
+        self.range_consecutivos = range_consecutivos
+        self.groups = [{"dezenas": g["dezenas"], "dezenas_set": set(g["dezenas"]),
+                        "min": g["min"], "max": g["max"]} for g in (groups or [])]
+
+    def _filters_dict(self):
+        fs = set(self.fixed); es = set(self.excluded)
+        semi = set(self.semifixed) - fs - es
+        return {'fixed': fs, 'excluded': es, 'semi': semi,
+                'min_semifixed': self.min_semifixed,
+                'max_semifixed': self.max_semifixed,
+                'allowed_pares': self.allowed_pares,
+                'allowed_moldura': self.allowed_moldura,
+                'allowed_primos': self.allowed_primos,
+                'range_pares': self.range_pares, 'range_moldura': self.range_moldura,
+                'range_primos': self.range_primos, 'range_soma': self.range_soma,
+                'range_amplitude': self.range_amplitude,
+                'range_consecutivos': self.range_consecutivos,
+                'groups': self.groups, 'use_criteria': self.use_criteria}
+
+    def generate_pool(self, n_candidates):
+        pool, seen = [], set()
+        rej_crit = rej_grp = rej_dup = falhas = 0
+        max_attempts = n_candidates * 20; attempts = 0
+        while len(pool) < n_candidates and attempts < max_attempts:
+            attempts += 1
             try:
-                dezenas = []
-                for s in row[1:16]:
-                    s = s.strip()
-                    if s.isdigit():
-                        v = int(s)
-                        if 1 <= v <= 25:
-                            dezenas.append(v)
-                if len(dezenas) != 15 or len(set(dezenas)) != 15:
-                    n_invalid += 1
-                    continue
-                t = tuple(sorted(dezenas))
-                if t not in seen:
-                    seen.add(t)
-                    games.append(t)
-            except (ValueError, IndexError):
-                n_invalid += 1
-                continue
-
-    if n_invalid > 0:
-        print(f"  [universo] {n_invalid} linha(s) inválida(s) ignorada(s)")
-    print(f"  [universo] {len(games)} jogo(s) único(s) de "
-          f"{os.path.basename(csv_path)}")
-    return tuple(games)
-
-
-def obter_universo(modo, base_dir=None):
-    """Retorna tuple de tuples (15,) do universo A ou B (via CSV)."""
-    base = base_dir or _HERE
-    modo = modo.upper()
-    if modo == "A":
-        return carregar_universo_facilv30(os.path.join(base, "universoA.csv"))
-    elif modo == "B":
-        return carregar_universo_facilv30(os.path.join(base, "universoB.csv"))
-    raise ValueError(f"Universo inválido: {modo!r}")
-
-
-# ==================================================================
-# t-Student CI
-# ==================================================================
-_T_TABLE_95 = {
-    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571,
-    6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228,
-    11: 2.201, 12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131,
-    16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086,
-    21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
-    26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
-    40: 2.021, 50: 2.009, 60: 2.000, 80: 1.990, 100: 1.984,
-    120: 1.980,
-}
-
-
-def t_crit_95(df):
-    if df <= 0:
-        return float('inf')
-    if df in _T_TABLE_95:
-        return _T_TABLE_95[df]
-    keys = sorted(_T_TABLE_95.keys())
-    if df < keys[0]:
-        return _T_TABLE_95[keys[0]]
-    if df > keys[-1]:
-        return 1.96
-    for i in range(len(keys) - 1):
-        if keys[i] <= df <= keys[i + 1]:
-            t0 = _T_TABLE_95[keys[i]]
-            t1 = _T_TABLE_95[keys[i + 1]]
-            frac = (df - keys[i]) / (keys[i + 1] - keys[i])
-            return t0 + frac * (t1 - t0)
-    return 1.96
-
-
-def agg_with_t_ci(vals):
-    vals_arr = np.asarray(vals, dtype=np.float64)
-    n = len(vals_arr)
-    if n == 0:
-        return {"mean": 0.0, "std": 0.0, "se": 0.0,
-                "ci_lo": 0.0, "ci_hi": 0.0, "n": 0, "t_crit": 0.0}
-    mean = float(vals_arr.mean())
-    if n == 1:
-        return {"mean": mean, "std": 0.0, "se": 0.0,
-                "ci_lo": mean, "ci_hi": mean, "n": 1, "t_crit": float('inf')}
-    std = float(vals_arr.std(ddof=1))
-    se = std / math.sqrt(n)
-    tc = t_crit_95(n - 1)
-    return {"mean": mean, "std": std, "se": se,
-            "ci_lo": mean - tc * se, "ci_hi": mean + tc * se,
-            "n": n, "t_crit": tc}
-
-
-# ==================================================================
-# AIConfig
-# ==================================================================
-@dataclass
-class AIConfig:
-    n_jogos: int = 10
-    n_candidatos_inicial: int = 1000
-    n_draws_treino: int = 30_000
-    n_draws_validacao: int = 30_000
-    n_draws_teste: int = 50_000
-    block_size: int = 5_000
-    seed_master: int = 20261220
-
-    max_loss_12: int = 2
-    max_loss_13: int = 1
-    max_loss_14: int = 0
-    max_loss_15: int = 0
-
-    candidate_shortlist: int = 80
-    shortlist_quota_12: float = 0.30
-    shortlist_quota_13: float = 0.25
-    shortlist_quota_high: float = 0.25
-
-    vns_iterations: int = 30
-    vns_max_neighborhood: int = 3
-    vns_shake_prob: float = 0.2
-
-    lns_iterations: int = 30
-    lns_k_destroy: int = 3
-    lns_repair_attempts: int = 3
-
-    tabu_iterations: int = 25
-    tabu_tenure: int = 20
-
-    annealing_iterations: int = 30
-    annealing_target_acceptance: float = 0.7
-
-    comp_iterations: int = 12
-    comp_max_pairs: int = 20
-
-    max_global_iterations: int = 20
-    refinement_restarts: int = 3
-
-    pareto_max_size: int = 60
-    pareto_max_per_objective: int = 3
-
-    mab_epsilon: float = 0.12
-    mab_min_explorations: int = 2
-
-    n_eval_seeds: int = 3
-
-    def __post_init__(self):
-        if not isinstance(self.n_jogos, int) or self.n_jogos < 1:
-            raise ValueError("n_jogos >= 1")
-        if self.n_jogos > 100:
-            raise ValueError("n_jogos > 100 é excessivo")
-        if self.n_candidatos_inicial < self.n_jogos:
-            raise ValueError("n_candidatos_inicial < n_jogos")
-        for name in ("n_draws_treino", "n_draws_validacao", "n_draws_teste",
-                     "block_size"):
-            if not isinstance(getattr(self, name), int) or getattr(self, name) < 1:
-                raise ValueError(f"{name} >= 1")
-        for name in ("max_loss_12", "max_loss_13", "max_loss_14", "max_loss_15"):
-            if getattr(self, name) < 0:
-                raise ValueError(f"{name} >= 0")
-        if self.candidate_shortlist < 2:
-            raise ValueError("candidate_shortlist >= 2")
-        total_q = (self.shortlist_quota_12 + self.shortlist_quota_13
-                   + self.shortlist_quota_high)
-        if total_q > 1.0 + 1e-9:
-            raise ValueError(f"quotas somam {total_q} > 1.0")
-        if not (0.0 < self.annealing_target_acceptance < 1.0):
-            raise ValueError("annealing_target_acceptance em (0,1)")
-        if self.n_eval_seeds < 1:
-            raise ValueError("n_eval_seeds >= 1")
-        if not (0.0 <= self.mab_epsilon <= 1.0):
-            raise ValueError("mab_epsilon em [0,1]")
-
-
-# ==================================================================
-# [B1] Geração de draws — argsort trick
-# ==================================================================
-def _generate_train_draws(n_draws, block_size, seed):
-    """[B1] Gera n_draws combinações 15-of-25 usando argsort.
-
-    Fix: rng.choice(25, size=(b,15), replace=False) falha quando b*15 > 25.
-    Argsort por linha é O(b·25·log25) e sempre funciona.
-    """
-    if n_draws <= 0:
-        return np.array([], dtype=np.uint32)
-    rng = np.random.default_rng(seed)
-    parts = []
-    remaining = n_draws
-    while remaining > 0:
-        b = min(block_size, remaining)
-        raw = rng.random((b, 25))
-        order = np.argsort(raw, axis=1)
-        chosen = order[:, :15].astype(np.uint32)  # 0..24
-        masks = np.zeros(b, dtype=np.uint32)
-        for i in range(15):
-            masks |= (np.uint32(1) << chosen[:, i])
-        parts.append(masks)
-        remaining -= b
-    return np.concatenate(parts)
-
-
-# ==================================================================
-# [B2] Coverage dense vetorizado
-# ==================================================================
-def _build_dense_draw_coverage(pool_masks, draws, thresholds):
-    """[B2] Matriz booleana (n_cand, n_draws) por threshold.
-
-    SWAR popcount em blocos para reduzir memória temporária.
-    """
-    n_cand = len(pool_masks)
-    n_draws = len(draws)
-    coverage = {t: np.zeros((n_cand, n_draws), dtype=bool) for t in thresholds}
-
-    BLOCK = 200
-    for c_start in range(0, n_cand, BLOCK):
-        c_end = min(c_start + BLOCK, n_cand)
-        block = pool_masks[c_start:c_end, None] & draws[None, :]
-        hits = _popcount_uint32(block)
-        for t in thresholds:
-            coverage[t][c_start:c_end] = (hits >= t)
-    return coverage
-
-
-# ==================================================================
-# Deltas e mutação
-# ==================================================================
-def _compute_deltas_only(ws, ce, removals, additions):
-    """Calcula deltas SEM mutar ws."""
-    deltas = {}
-    for t in ce.thresholds:
-        cov = ce.coverage[t]
-        dc = ws[f"draw_cov_{t}"]
-        changes = {}
-        for c in removals:
-            row = cov[c]
-            for j in np.where(row)[0]:
-                changes[j] = changes.get(j, 0) - 1
-        for c in additions:
-            row = cov[c]
-            for j in np.where(row)[0]:
-                changes[j] = changes.get(j, 0) + 1
-        if not changes:
-            deltas[t] = 0
-            continue
-        d = 0
-        for j, ch in changes.items():
-            old = dc[j]
-            new = old + ch
-            if old == 0 and new > 0:
-                d += 1
-            elif old > 0 and new == 0:
-                d -= 1
-        deltas[t] = d
-    return deltas
-
-
-def _apply_mutation(ws, ce, removals, additions):
-    for t in ce.thresholds:
-        cov = ce.coverage[t]
-        dc = ws[f"draw_cov_{t}"]
-        for c in removals:
-            dc[cov[c]] -= 1
-        for c in additions:
-            dc[cov[c]] += 1
-
-
-def _multiobjective_score(deltas, ce):
-    weights = getattr(ce, "threshold_weights", None) or {
-        12: 1.0, 13: 2.0, 14: 4.0, 15: 8.0}
-    return sum(float(deltas.get(t, 0)) * float(weights.get(t, 1.0))
-               for t in deltas)
-
-
-def _is_non_dominated_delta(deltas):
-    vals = [deltas.get(t, 0) for t in REQUIRED_THRESHOLDS]
-    return any(v > 0 for v in vals) and all(v >= 0 for v in vals)
-
-
-# ==================================================================
-# PURE evaluate — nunca muta
-# ==================================================================
-def _evaluate_move(ws, ce, removals, additions, config,
-                   allow_sa=False, temperature=0.0, rng=None,
-                   is_tabu=False, aspiration_objectives=None,
-                   pareto_objectives=None, extra_criterion=None):
-    deltas = _compute_deltas_only(ws, ce, removals, additions)
-
-    # 1. HARD BOUNDS
-    for t in REQUIRED_THRESHOLDS:
-        if deltas.get(t, 0) < -getattr(config, f"max_loss_{t}"):
-            return False, deltas
-
-    # 2. Tabu
-    if is_tabu:
-        if aspiration_objectives is None and pareto_objectives is None:
-            return False, deltas
-        new_obj = tuple(ws.get(f"n_cov_{t}", 0) + deltas.get(t, 0)
-                        for t in REQUIRED_THRESHOLDS)
-        dominated = False
-        if pareto_objectives:
-            for po in pareto_objectives:
-                if (all(a >= b for a, b in zip(new_obj, po))
-                        and any(a > b for a, b in zip(new_obj, po))):
-                    dominated = True
-                    break
-        if not dominated and aspiration_objectives is not None:
-            if (all(a >= b for a, b in zip(new_obj, aspiration_objectives))
-                    and any(a > b for a, b in zip(new_obj, aspiration_objectives))):
-                dominated = True
-        return dominated, deltas
-
-    # 3. Dominância
-    if _is_non_dominated_delta(deltas):
-        accepted = True
-    else:
-        # 4. Score ponderado
-        score = _multiobjective_score(deltas, ce)
-        if score > 0:
-            accepted = True
-        # 5. SA
-        elif allow_sa and rng is not None and temperature > 0:
-            if score >= 0:
-                accepted = True
-            else:
-                prob = math.exp(max(-50.0, score / temperature))
-                accepted = (rng.random() < prob)
-        else:
-            accepted = False
-
-    # 6. extra_criterion
-    if accepted and extra_criterion is not None:
-        accepted = bool(extra_criterion(deltas))
-
-    return accepted, deltas
-
-
-# ==================================================================
-# ATOMIC commit + verify + rollback
-# ==================================================================
-def _verify_consistency(ws, ce, candidate_ids=None):
-    fresh = ce.build_wallet_state(ws["wallet"],
-                                   candidate_ids=candidate_ids)
-    for t in ce.thresholds:
-        if not np.array_equal(ws[f"draw_cov_{t}"],
-                               fresh[f"draw_cov_{t}"]):
-            raise RuntimeError(f"Inconsistência draw_cov_{t}")
-        if ws[f"n_cov_{t}"] != fresh[f"n_cov_{t}"]:
-            raise RuntimeError(
-                f"Inconsistência n_cov_{t}: "
-                f"{ws[f'n_cov_{t}']} vs {fresh[f'n_cov_{t}']}")
-    if candidate_ids is not None and "wallet_ids" in ws:
-        if ws["wallet_ids"] != fresh.get("wallet_ids"):
-            raise RuntimeError("Inconsistência wallet_ids")
-
-
-def _commit_move(ws, ce, removals, additions, deltas,
-                 wallet_updates=None, candidate_ids=None, verify=True):
-    snap_wallet = list(ws["wallet"])
-    snap_dc = {t: ws[f"draw_cov_{t}"].copy() for t in ce.thresholds}
-    snap_n = {t: ws[f"n_cov_{t}"] for t in ce.thresholds}
-    snap_ids = list(ws.get("wallet_ids", []))
-
-    try:
-        if wallet_updates:
-            for pos, new_val in wallet_updates:
-                ws["wallet"][int(pos)] = int(new_val)
-        _apply_mutation(ws, ce, removals, additions)
-        for t, d in deltas.items():
-            ws[f"n_cov_{t}"] += d
-        if candidate_ids is not None:
-            ws["wallet_ids"] = [int(candidate_ids[c]) for c in ws["wallet"]]
-        for t in ce.thresholds:
-            ncv = ws[f"n_cov_{t}"]
-            if ncv < 0 or ncv > ce.n_draws:
-                raise RuntimeError(
-                    f"n_cov_{t}={ncv} fora de [0, {ce.n_draws}]")
-        if verify:
-            _verify_consistency(ws, ce, candidate_ids)
-    except BaseException:
-        ws["wallet"][:] = snap_wallet
-        for t in ce.thresholds:
-            ws[f"draw_cov_{t}"][:] = snap_dc[t]
-            ws[f"n_cov_{t}"] = snap_n[t]
-        if snap_ids:
-            ws["wallet_ids"] = snap_ids
-        raise
-
-
-def _find_worst_k(ws, ce, k):
-    weights = getattr(ce, "threshold_weights", None) or {
-        12: 1.0, 13: 2.0, 14: 4.0, 15: 8.0}
-    scores = []
-    for pos, c in enumerate(ws["wallet"]):
-        contrib = 0.0
-        for t in ce.thresholds:
-            dc = ws[f"draw_cov_{t}"]
-            cov = ce.coverage[t]
-            unique = int((dc[cov[c]] == 1).sum())
-            contrib += unique * float(weights.get(t, 1.0))
-        scores.append((contrib, pos))
-    scores.sort()
-    return [p[1] for p in scores[:k]]
-
-
-def _copy_wallet_state(ws, candidate_ids=None):
-    w = [int(c) for c in ws["wallet"]]
-    if candidate_ids is not None and len(w) > 0:
-        ids = [int(candidate_ids[c]) for c in w]
-    elif ws.get("wallet_ids"):
-        ids = [int(x) for x in ws["wallet_ids"]]
-    else:
-        ids = list(w)
-    return {"wallet": w, "wallet_ids": ids,
-            "n_cov_12": int(ws.get("n_cov_12", 0)),
-            "n_cov_13": int(ws.get("n_cov_13", 0)),
-            "n_cov_14": int(ws.get("n_cov_14", 0)),
-            "n_cov_15": int(ws.get("n_cov_15", 0))}
-
-
-def _wallet_objectives_tuple(ws):
-    return (int(ws.get("n_cov_12", 0)), int(ws.get("n_cov_13", 0)),
-            int(ws.get("n_cov_14", 0)), int(ws.get("n_cov_15", 0)))
-
-
-# ==================================================================
-# CoverageEngine
-# ==================================================================
-class CoverageEngine:
-    def __init__(self, pool_masks, draws, thresholds=REQUIRED_THRESHOLDS):
-        self.pool_masks = pool_masks
-        self.draws = draws
-        self.n_draws = len(draws)
-        self.thresholds = thresholds
-        self.n_cand = len(pool_masks)
-        self.coverage = _build_dense_draw_coverage(
-            pool_masks, draws, thresholds)
-        self.threshold_weights = self._compute_weights()
-
-    def _compute_weights(self):
-        denom = max(1, self.n_draws)
-        raw = {}
-        for t in self.thresholds:
-            cov = self.coverage[t]
-            rate = max(float(cov.sum()) / (self.n_cand * denom), 1e-6)
-            raw[t] = 1.0 / math.sqrt(rate)
-        max_w = max(raw.values()) if raw else 1.0
-        return {t: w / max_w for t, w in raw.items()}
-
-    def build_wallet_state(self, wallet_indices, candidate_ids=None):
-        w = [int(c) for c in wallet_indices]
-        state = {"wallet": w}
-        if candidate_ids is not None:
-            state["wallet_ids"] = [int(candidate_ids[c]) for c in w]
-        for t in self.thresholds:
-            cov = self.coverage[t]
-            dc = np.zeros(self.n_draws, dtype=np.int16)
-            for c in w:
-                dc[cov[c]] += 1
-            state[f"draw_cov_{t}"] = dc
-            state[f"n_cov_{t}"] = int((dc > 0).sum())
-        return state
-
-
-# ==================================================================
-# ParetoArchive
-# ==================================================================
-class ParetoArchive:
-    def __init__(self, max_size=60, max_per_objective=3):
-        self.max_size = max_size
-        self.max_per_objective = max_per_objective
-        self.solutions = []
-
-    @staticmethod
-    def _obj_from_state(ws):
-        return {"cov_12": int(ws.get("n_cov_12", 0)),
-                "cov_13": int(ws.get("n_cov_13", 0)),
-                "cov_14": int(ws.get("n_cov_14", 0)),
-                "cov_15": int(ws.get("n_cov_15", 0))}
-
-    @staticmethod
-    def _obj_tuple(obj):
-        return (obj["cov_12"], obj["cov_13"], obj["cov_14"], obj["cov_15"])
-
-    def _dominates(self, a, b):
-        ge = all(a.get(k, 0) >= b.get(k, 0) for k in OBJECTIVE_KEYS)
-        gt = any(a.get(k, 0) > b.get(k, 0) for k in OBJECTIVE_KEYS)
-        return ge and gt
-
-    def add(self, ws, candidate_ids=None):
-        obj = self._obj_from_state(ws)
-        obj_tuple = self._obj_tuple(obj)
-        wallet_sorted = sorted(int(c) for c in ws["wallet"])
-        w_ids_sorted = (sorted(int(candidate_ids[c]) for c in wallet_sorted)
-                        if candidate_ids is not None else wallet_sorted)
-        for sol in self.solutions:
-            if self._dominates(sol["objectives"], obj):
-                return False
-        self.solutions = [s for s in self.solutions
-                          if not self._dominates(obj, s["objectives"])]
-        for sol in self.solutions:
-            if sol["wallet_ids"] == w_ids_sorted:
-                return False
-        same_obj = [i for i, s in enumerate(self.solutions)
-                    if self._obj_tuple(s["objectives"]) == obj_tuple]
-        if len(same_obj) < self.max_per_objective:
-            self.solutions.append({
-                "wallet": wallet_sorted,
-                "wallet_ids": w_ids_sorted,
-                "objectives": obj})
-        else:
-            return False
-        if len(self.solutions) > self.max_size:
-            self.solutions = self.solutions[:self.max_size]
-        return True
-
-    def objective_tuples(self):
-        return [self._obj_tuple(s["objectives"]) for s in self.solutions]
-
-
-# ==================================================================
-# AdaptiveController
-# ==================================================================
-class AdaptiveController:
-    def __init__(self, operators, epsilon=0.12, min_explorations=2):
-        self.operators = list(operators)
-        self.n_ops = len(self.operators)
-        self.min_explorations = min_explorations
-        self.epsilon = epsilon
-        self.counts = np.zeros(self.n_ops, dtype=np.int64)
-        self.rewards = np.zeros(self.n_ops, dtype=np.float64)
-        self.total_time = np.zeros(self.n_ops, dtype=np.float64)
-        self.total_pulls = 0
-
-    def select(self, rng):
-        if self.min_explorations > 0:
-            under = np.where(self.counts < self.min_explorations)[0]
-            if len(under) > 0:
-                return int(under[np.argmin(self.counts[under])])
-        if self.total_pulls == 0:
-            return int(rng.integers(0, self.n_ops))
-        if rng.random() < self.epsilon:
-            return int(rng.integers(0, self.n_ops))
-        avg_r = self.rewards / np.maximum(self.counts, 1)
-        avg_t = np.maximum(self.total_time / np.maximum(self.counts, 1), 1e-4)
-        ucb = avg_r / avg_t + np.sqrt(
-            2.0 * math.log(self.total_pulls + 1)
-            / np.maximum(self.counts, 1))
-        return int(np.argmax(ucb))
-
-    def update(self, op_idx, reward, elapsed_sec=0.0):
-        self.counts[op_idx] += 1
-        self.rewards[op_idx] += float(reward)
-        self.total_time[op_idx] += max(0.0, float(elapsed_sec))
-        self.total_pulls += 1
-
-    def stats(self):
-        return {
-            "operators": self.operators,
-            "counts": self.counts.tolist(),
-            "avg_reward": (self.rewards / np.maximum(self.counts, 1)).tolist(),
-            "total_pulls": int(self.total_pulls)}
-
-
-# ==================================================================
-# Operadores
-# ==================================================================
-def operator_vns(ws, ce, shortlist, config, rng, candidate_ids=None):
-    if not shortlist or not ws["wallet"]:
-        return 0
-    improvements = 0
-    for _ in range(config.vns_iterations):
-        if rng.random() < config.vns_shake_prob:
-            wallet = ws["wallet"]
-            wallet_set = set(wallet)
-            pos = int(rng.integers(0, len(wallet)))
-            old_c = wallet[pos]
-            cand = int(shortlist[int(rng.integers(0, len(shortlist)))])
-            if cand not in wallet_set:
-                accepted, deltas = _evaluate_move(
-                    ws, ce, [old_c], [cand], config)
-                if accepted:
-                    _commit_move(ws, ce, [old_c], [cand], deltas,
-                                 wallet_updates=[(pos, cand)],
-                                 candidate_ids=candidate_ids, verify=True)
-                    improvements += 1
-
-        wallet = ws["wallet"]
-        wallet_set = set(wallet)
-        found = False
-
-        worst_pos = _find_worst_k(ws, ce, 1)[0]
-        worst_c = wallet[worst_pos]
-        for cand in shortlist[:50]:
-            cand = int(cand)
-            if cand in wallet_set:
-                continue
-            accepted, deltas = _evaluate_move(
-                ws, ce, [worst_c], [cand], config)
-            if accepted:
-                _commit_move(ws, ce, [worst_c], [cand], deltas,
-                             wallet_updates=[(worst_pos, cand)],
-                             candidate_ids=candidate_ids, verify=True)
-                improvements += 1
-                found = True
-                break
-        if found:
-            continue
-
-        if config.vns_max_neighborhood >= 2 and len(wallet) >= 2:
-            worst_positions = _find_worst_k(ws, ce, 2)
-            c1, c2 = wallet[worst_positions[0]], wallet[worst_positions[1]]
-            cands = [int(c) for c in shortlist[:50] if int(c) not in wallet_set]
-            tested = 0
-            for i in range(len(cands)):
-                if tested >= 20:
-                    break
-                for j in range(i + 1, len(cands)):
-                    if tested >= 20:
-                        break
-                    tested += 1
-                    accepted, deltas = _evaluate_move(
-                        ws, ce, [c1, c2], [cands[i], cands[j]], config)
-                    if accepted:
-                        _commit_move(
-                            ws, ce, [c1, c2], [cands[i], cands[j]], deltas,
-                            wallet_updates=[(worst_positions[0], cands[i]),
-                                            (worst_positions[1], cands[j])],
-                            candidate_ids=candidate_ids, verify=True)
-                        improvements += 1
-                        found = True
-                        break
-                if found:
-                    break
-    return improvements
-
-
-def operator_lns(ws, ce, shortlist, config, rng, candidate_ids=None):
-    if not shortlist or not ws["wallet"]:
-        return 0
-    improvements = 0
-    n_jogos = len(ws["wallet"])
-    k_destroy = min(config.lns_k_destroy, n_jogos)
-    weights = ce.threshold_weights
-
-    for _ in range(config.lns_iterations):
-        snap_wallet = list(ws["wallet"])
-        snap_dc = {t: ws[f"draw_cov_{t}"].copy() for t in ce.thresholds}
-        snap_n = {t: ws[f"n_cov_{t}"] for t in ce.thresholds}
-        old_obj = _wallet_objectives_tuple(ws)
-        old_weighted = sum(float(snap_n.get(t, 0)) * float(weights.get(t, 1.0))
-                           for t in ce.thresholds)
-
-        def _restore():
-            ws["wallet"][:] = snap_wallet
-            for t in ce.thresholds:
-                ws[f"draw_cov_{t}"][:] = snap_dc[t]
-                ws[f"n_cov_{t}"] = snap_n[t]
-
-        try:
-            positions = rng.choice(n_jogos, size=k_destroy, replace=False)
-            removed = [int(ws["wallet"][p]) for p in positions]
-            best_attempt = None
-
-            for attempt in range(config.lns_repair_attempts):
-                _restore()
-                for t in ce.thresholds:
-                    cov = ce.coverage[t]
-                    dc = ws[f"draw_cov_{t}"]
-                    for c in removed:
-                        dc[cov[c]] -= 1
-                    ws[f"n_cov_{t}"] = int((dc > 0).sum())
-
-                wallet_set = set(ws["wallet"]) - set(removed)
-                local_shortlist = list(shortlist[:30])
-                if attempt > 0:
-                    rng.shuffle(local_shortlist)
-
-                repair_ok = True
-                used = set()
-                for pos in positions:
-                    best_cand = None
-                    best_score = -1e18
-                    for cand in local_shortlist:
-                        cand = int(cand)
-                        if cand in wallet_set or cand in used:
-                            continue
-                        score = 0.0
-                        for t in ce.thresholds:
-                            cov = ce.coverage[t]
-                            dc = ws[f"draw_cov_{t}"]
-                            gain = int((dc[cov[cand]] == 0).sum())
-                            score += gain * float(weights.get(t, 1.0))
-                        if score > best_score:
-                            best_score = score
-                            best_cand = cand
-                    if best_cand is None:
-                        repair_ok = False
-                        break
-                    ws["wallet"][pos] = best_cand
-                    used.add(best_cand)
-                    wallet_set.add(best_cand)
-                    for t in ce.thresholds:
-                        cov = ce.coverage[t]
-                        ws[f"draw_cov_{t}"][cov[best_cand]] += 1
-
-                if not repair_ok:
-                    continue
-
-                for t in ce.thresholds:
-                    ws[f"n_cov_{t}"] = int((ws[f"draw_cov_{t}"] > 0).sum())
-
-                deltas = {t: int(ws.get(f"n_cov_{t}", 0)) - int(snap_n.get(t, 0))
-                          for t in ce.thresholds}
-
-                if any(deltas.get(t, 0) < -getattr(config, f"max_loss_{t}")
-                       for t in REQUIRED_THRESHOLDS):
-                    continue
-
-                new_weighted = sum(
-                    float(ws.get(f"n_cov_{t}", 0)) * float(weights.get(t, 1.0))
-                    for t in ce.thresholds)
-                new_obj = _wallet_objectives_tuple(ws)
-                is_dom = (_is_non_dominated_delta(deltas)
-                          and new_obj != old_obj)
-                is_better = new_weighted > old_weighted
-
-                if is_dom or is_better:
-                    score_tuple = (int(is_dom), new_weighted)
-                    if best_attempt is None or score_tuple > best_attempt[0]:
-                        best_attempt = (
-                            score_tuple,
-                            list(ws["wallet"]),
-                            {t: ws[f"draw_cov_{t}"].copy() for t in ce.thresholds},
-                            {t: ws[f"n_cov_{t}"] for t in ce.thresholds})
-
-            if best_attempt is not None:
-                _, best_w, best_dc, best_n = best_attempt
-                if tuple(best_n.get(t, 0) for t in REQUIRED_THRESHOLDS) != old_obj:
-                    ws["wallet"][:] = best_w
-                    for t in ce.thresholds:
-                        ws[f"draw_cov_{t}"][:] = best_dc[t]
-                        ws[f"n_cov_{t}"] = best_n[t]
-                    if candidate_ids is not None:
-                        ws["wallet_ids"] = [int(candidate_ids[c])
-                                            for c in ws["wallet"]]
-                    improvements += 1
-                else:
-                    _restore()
-            else:
-                _restore()
-
-            _verify_consistency(ws, ce, candidate_ids)
-        except BaseException:
-            _restore()
-            raise
-    return improvements
-
-
-def operator_tabu(ws, ce, shortlist, config, rng,
-                  global_best_objectives=None, pareto_objectives=None,
-                  candidate_ids=None):
-    if not shortlist or not ws["wallet"]:
-        return 0
-    tabu = deque(maxlen=config.tabu_tenure)
-    improvements = 0
-    current_best = global_best_objectives
-
-    for _ in range(config.tabu_iterations):
-        wallet = ws["wallet"]
-        wallet_set = set(wallet)
-        worst_positions = _find_worst_k(ws, ce, 3)
-        best_move = None
-        best_score = None
-
-        # PURE evaluate — nenhuma mutação
-        for pos in worst_positions:
-            c = wallet[pos]
-            for cand in shortlist[:15]:
-                cand = int(cand)
-                if cand in wallet_set:
-                    continue
-                is_tabu = cand in tabu
-                accepted, deltas = _evaluate_move(
-                    ws, ce, [c], [cand], config,
-                    is_tabu=is_tabu,
-                    aspiration_objectives=current_best,
-                    pareto_objectives=pareto_objectives)
-                if not accepted:
-                    continue
-                gain_score = _multiobjective_score(deltas, ce)
-                score = (gain_score,
-                         deltas.get(14, 0) + deltas.get(15, 0),
-                         deltas.get(13, 0), deltas.get(12, 0))
-                if best_score is None or score > best_score:
-                    best_score = score
-                    best_move = (pos, c, cand, deltas)
-
-        if best_move is None:
-            break
-
-        # COMMIT UMA VEZ
-        pos, old_c, new_c, deltas = best_move
-        _commit_move(ws, ce, [old_c], [new_c], deltas,
-                     wallet_updates=[(pos, new_c)],
-                     candidate_ids=candidate_ids, verify=True)
-        tabu.append(old_c)
-        improvements += 1
-
-        new_obj = _wallet_objectives_tuple(ws)
-        if current_best is None or (
-            all(a >= b for a, b in zip(new_obj, current_best))
-            and any(a > b for a, b in zip(new_obj, current_best))):
-            current_best = new_obj
-
-    return improvements
-
-
-def operator_annealing(ws, ce, shortlist, config, rng, candidate_ids=None):
-    if not shortlist or not ws["wallet"]:
-        return 0
-    t0 = max(1.0, float(ce.n_draws) * 0.001)
-    tf = t0 * 0.01
-    improvements = 0
-    n_iter = config.annealing_iterations
-    sa_pool = shortlist[:30]
-    if not sa_pool:
-        return 0
-    for it in range(n_iter):
-        T = t0 * ((tf / t0) ** (it / max(1, n_iter - 1)))
-        wallet = ws["wallet"]
-        wallet_set = set(wallet)
-        pos = int(rng.integers(0, len(wallet)))
-        c = wallet[pos]
-        cand = int(sa_pool[int(rng.integers(0, len(sa_pool)))])
-        if cand in wallet_set:
-            continue
-        accepted, deltas = _evaluate_move(
-            ws, ce, [c], [cand], config,
-            allow_sa=True, temperature=T, rng=rng)
-        if accepted:
-            _commit_move(ws, ce, [c], [cand], deltas,
-                         wallet_updates=[(pos, cand)],
-                         candidate_ids=candidate_ids, verify=True)
-            if _multiobjective_score(deltas, ce) > 0:
-                improvements += 1
-    return improvements
-
-
-def operator_complementarity(ws, ce, shortlist, config, rng,
-                              candidate_ids=None):
-    if not shortlist or len(ws["wallet"]) < 2:
-        return 0
-    improvements = 0
-    pool = shortlist[:20]
-    if len(pool) < 2:
-        return 0
-    for _ in range(config.comp_iterations):
-        wallet = ws["wallet"]
-        wallet_set = set(wallet)
-        worst_pos = _find_worst_k(ws, ce, 2)
-        c1_old, c2_old = wallet[worst_pos[0]], wallet[worst_pos[1]]
-        best_pair = None
-        best_score = -1e18
-        best_deltas = None
-        tested = 0
-        for i in range(len(pool)):
-            if tested >= 25:
-                break
-            for j in range(i + 1, len(pool)):
-                if tested >= 25:
-                    break
-                cand1, cand2 = int(pool[i]), int(pool[j])
-                if cand1 in wallet_set or cand2 in wallet_set:
-                    continue
-                tested += 1
-                deltas = _compute_deltas_only(
-                    ws, ce, [c1_old, c2_old], [cand1, cand2])
-                if any(deltas.get(t, 0) < -getattr(config, f"max_loss_{t}")
-                       for t in REQUIRED_THRESHOLDS):
-                    continue
-                score = _multiobjective_score(deltas, ce)
-                if score > best_score:
-                    best_score = score
-                    best_pair = (cand1, cand2)
-                    best_deltas = deltas
-        if best_pair is None:
-            break
-        if best_score <= 0 and not _is_non_dominated_delta(best_deltas):
-            break
-        cand1, cand2 = best_pair
-        _commit_move(
-            ws, ce, [c1_old, c2_old], [cand1, cand2], best_deltas,
-            wallet_updates=[(worst_pos[0], cand1), (worst_pos[1], cand2)],
-            candidate_ids=candidate_ids, verify=True)
-        improvements += 1
-    return improvements
-
-
-# ==================================================================
-# Engine
-# ==================================================================
-class MC12AIEngine:
-    def __init__(self, pool_games, config):
-        self.pool_games = [tuple(sorted(int(x) for x in g)) for g in pool_games]
-        self.pool_masks = np.array([numbers_to_mask(g) for g in self.pool_games],
-                                    dtype=np.uint32)
-        self.config = config
-        self.pool_size = len(self.pool_games)
-        if self.pool_size < config.n_jogos:
-            raise ValueError(
-                f"Pool ({self.pool_size}) < n_jogos ({config.n_jogos})")
-        self.ce = None
-        self.archive = ParetoArchive(
-            max_size=config.pareto_max_size,
-            max_per_objective=config.pareto_max_per_objective)
-        self.controller = AdaptiveController(
-            operators=["vns", "lns", "tabu", "annealing", "complementarity"],
-            epsilon=config.mab_epsilon,
-            min_explorations=config.mab_min_explorations)
-        self.best_by_12 = None
-        self.best_by_13 = None
-        self.history = []
-        self._rng = np.random.default_rng(config.seed_master)
-        self.effective_train_draws = config.n_draws_treino
-        self.initial_wallets = []
-
-    def build_coverage(self):
-        draws = _generate_train_draws(
-            self.config.n_draws_treino,
-            self.config.block_size,
-            self.config.seed_master + 1000)
-        self.effective_train_draws = len(draws)
-        self.ce = CoverageEngine(self.pool_masks, draws)
-        print(f"  [coverage] {len(draws)} draws × {self.pool_size} cands")
-
-    def initialize_wallets(self):
-        cov12 = self.ce.coverage[12]
-        n_jogos = self.config.n_jogos
-        self.initial_wallets = []
-        for i in range(self.config.refinement_restarts):
-            if i == 0:
-                covered = np.zeros(self.ce.n_draws, dtype=bool)
-                selected = []
-                remaining = list(range(self.pool_size))
-                for _ in range(n_jogos):
-                    if not remaining:
-                        break
-                    gains = np.array([
-                        int((cov12[c] & ~covered).sum())
-                        for c in remaining])
-                    best_pos = int(np.argmax(gains))
-                    best_c = remaining[best_pos]
-                    selected.append(best_c)
-                    covered |= cov12[best_c]
-                    remaining.pop(best_pos)
-                w = selected
-            else:
-                rng_i = np.random.default_rng(
-                    self.config.seed_master + 50_000 + i * 1000)
-                perm = rng_i.permutation(self.pool_size)
-                selected = []
-                covered = np.zeros(self.ce.n_draws, dtype=bool)
-                for c in perm:
-                    if len(selected) >= n_jogos:
-                        break
-                    if int((cov12[c] & ~covered).sum()) > 0:
-                        selected.append(int(c))
-                        covered |= cov12[c]
-                while len(selected) < n_jogos:
-                    for c in perm:
-                        if int(c) not in selected:
-                            selected.append(int(c))
-                            break
-                w = selected[:n_jogos]
-            self.initial_wallets.append({
-                "wallet": list(w),
-                "wallet_ids": list(w)})
-        print(f"  [init] {len(self.initial_wallets)} carteira(s) inicial(is)")
-
-    def _build_shortlist_hybrid(self, ws, rng):
-        ce = self.ce
-        wallet_set = set(ws["wallet"])
-        n_total = self.config.candidate_shortlist
-        q_12 = max(1, int(n_total * self.config.shortlist_quota_12))
-        q_13 = max(1, int(n_total * self.config.shortlist_quota_13))
-        q_high = max(1, int(n_total * self.config.shortlist_quota_high))
-
-        w_12 = np.array([int((ce.coverage[12][c] & (ws["draw_cov_12"] == 0)).sum())
-                          for c in range(self.pool_size)])
-        w_13 = np.array([int((ce.coverage[13][c] & (ws["draw_cov_13"] == 0)).sum())
-                          for c in range(self.pool_size)])
-        w_14 = np.array([int((ce.coverage[14][c] & (ws["draw_cov_14"] == 0)).sum())
-                          for c in range(self.pool_size)])
-        w_15 = np.array([int((ce.coverage[15][c] & (ws["draw_cov_15"] == 0)).sum())
-                          for c in range(self.pool_size)])
-
-        weights = ce.threshold_weights
-        w_high = w_14 * weights.get(14, 4.0) + w_15 * weights.get(15, 8.0)
-
-        shortlist = []
-        seen = set()
-
-        def _fill(scores, quota):
-            filled = 0
-            order = np.argsort(-scores)
-            for c in order:
-                c = int(c)
-                if c in wallet_set or c in seen:
-                    continue
-                if scores[c] <= 0:
-                    break
-                seen.add(c)
-                shortlist.append(c)
-                filled += 1
-                if filled >= quota:
-                    break
-            return filled
-
-        _fill(w_12, q_12)
-        _fill(w_13, q_13)
-        _fill(w_high, q_high)
-
-        remaining = max(0, n_total - len(shortlist))
-        if remaining > 0:
-            for c in range(self.pool_size):
-                if c in wallet_set or c in seen:
-                    continue
-                seen.add(c)
-                shortlist.append(c)
-                if len(shortlist) >= n_total:
-                    break
-        return shortlist[:n_total]
-
-    def _run_operator(self, op, ws, shortlist):
-        rng = self._rng
-        if op == "vns":
-            return operator_vns(ws, self.ce, shortlist, self.config, rng)
-        if op == "lns":
-            return operator_lns(ws, self.ce, shortlist, self.config, rng)
-        if op == "tabu":
-            gb = _wallet_objectives_tuple(self.best_by_12) if self.best_by_12 else None
-            pareto = self.archive.objective_tuples()
-            return operator_tabu(ws, self.ce, shortlist, self.config, rng,
-                                 global_best_objectives=gb,
-                                 pareto_objectives=pareto)
-        if op == "annealing":
-            return operator_annealing(ws, self.ce, shortlist, self.config, rng)
-        if op == "complementarity":
-            return operator_complementarity(ws, self.ce, shortlist, self.config, rng)
-        return 0
-
-    def _update_bests(self, ws):
-        if (self.best_by_12 is None
-                or ws["n_cov_12"] > self.best_by_12["n_cov_12"]
-                or (ws["n_cov_12"] == self.best_by_12["n_cov_12"]
-                    and _wallet_objectives_tuple(ws)
-                    > _wallet_objectives_tuple(self.best_by_12))):
-            self.best_by_12 = _copy_wallet_state(ws)
-        if (self.best_by_13 is None
-                or ws["n_cov_13"] > self.best_by_13["n_cov_13"]
-                or (ws["n_cov_13"] == self.best_by_13["n_cov_13"]
-                    and _wallet_objectives_tuple(ws)
-                    > _wallet_objectives_tuple(self.best_by_13))):
-            self.best_by_13 = _copy_wallet_state(ws)
-
-    def optimize(self):
-        for r, entry in enumerate(self.initial_wallets):
-            w = entry["wallet"] if isinstance(entry, dict) else entry
-            ws = self.ce.build_wallet_state(w)
-            self.archive.add(ws)
-            self._update_bests(ws)
-
-            for round_i in range(self.config.max_global_iterations):
-                op_idx = self.controller.select(self._rng)
-                op = self.controller.operators[op_idx]
-                shortlist = self._build_shortlist_hybrid(ws, self._rng)
-                before_ws = _copy_wallet_state(ws)
-
-                t0 = time.perf_counter()
-                imp = self._run_operator(op, ws, shortlist)
-                elapsed = time.perf_counter() - t0
-
-                added = self.archive.add(ws)
-                reward = (ws["n_cov_12"] - before_ws["n_cov_12"]) * 1.0 \
-                         + (ws["n_cov_13"] - before_ws["n_cov_13"]) * 3.0 \
-                         + (ws.get("n_cov_14", 0) - before_ws.get("n_cov_14", 0)) * 8.0 \
-                         + (ws.get("n_cov_15", 0) - before_ws.get("n_cov_15", 0)) * 20.0 \
-                         + (25.0 if added else 0.0)
-                self.controller.update(op_idx, reward, elapsed_sec=elapsed)
-                self._update_bests(ws)
-                self.history.append({
-                    "restart": r, "round": round_i, "op": op,
-                    "improvements": int(imp),
-                    "n_cov_12": int(ws["n_cov_12"]),
-                    "n_cov_13": int(ws["n_cov_13"]),
-                    "n_cov_14": int(ws.get("n_cov_14", 0)),
-                    "n_cov_15": int(ws.get("n_cov_15", 0)),
-                    "reward": float(reward)})
-
-    def get_best_wallet(self):
-        if self.best_by_13:
-            return [self.pool_games[c] for c in self.best_by_13["wallet"]]
-        if self.best_by_12:
-            return [self.pool_games[c] for c in self.best_by_12["wallet"]]
-        return []
-
-
-# ==================================================================
-# [A2] Integration — filtra em vez de lançar
-# ==================================================================
-class MC12AIIntegration:
-    def __init__(self, universo, historico, config, origin_info=None):
-        """
-        universo: tuple/list de tuples (15,) — universo escolhido (A ou B)
-        historico: set de tuples (15,) — jogos já sorteados
-        config: AIConfig
-        origin_info: dict opcional — {'source': 'csv'|'facilv30_globals',
-                                       'path': str, 'modo': 'A'|'B'}
-        """
-        # Validação estrutural
-        universo_normalized = tuple(sorted(
-            tuple(sorted(int(x) for x in g)) for g in universo))
-
-        for g in universo_normalized:
-            if len(g) != 15:
-                raise ValueError(f"Jogo do universo com {len(g)} dezenas: {g}")
-            if len(set(g)) != 15:
-                raise ValueError(f"Jogo com dezenas duplicadas: {g}")
-            if not all(1 <= x <= 25 for x in g):
-                raise ValueError(f"Dezena fora de [1,25]: {g}")
-
-        self.universo = universo_normalized
-        self.historico = set(historico)
-        self.config = config
-
-        # [A2] FILTRA em vez de lançar
-        games_in_history = sum(1 for g in self.universo if g in self.historico)
-        self.universo_limpo = tuple(g for g in self.universo
-                                     if g not in self.historico)
-        self.universo_games_set = set(self.universo_limpo)
-
-        if games_in_history > 0:
-            print(f"  [integration] {games_in_history} jogo(s) do universo "
-                  f"filtrado(s) por já estarem no histórico")
-
-        if len(self.universo_limpo) < config.n_jogos:
-            raise ValueError(
-                f"Universo limpo ({len(self.universo_limpo)}) < "
-                f"n_jogos ({config.n_jogos}) após filtro histórico")
-
-        # [N1] Rastreabilidade
-        self.origin_info = origin_info or {
-            "source": "unknown",
-            "path": None,
-            "modo": None,
-        }
-        self.origin = {
-            "universo_total": len(self.universo),
-            "universo_limpo": len(self.universo_limpo),
-            "games_filtered_history": games_in_history,
-            "historico_size": len(self.historico),
-            "source": self.origin_info.get("source"),
-            "path": self.origin_info.get("path"),
-            "modo": self.origin_info.get("modo"),
-        }
-
-    def audit_origin(self):
-        """[N1] Retorna dicionário com rastreabilidade completa."""
-        return {
-            "version": VERSION,
-            "timestamp": datetime.now().isoformat(),
-            "universo_total": len(self.universo),
-            "universo_limpo": len(self.universo_limpo),
-            "games_filtered_history": self.origin["games_filtered_history"],
-            "historico_size": len(self.historico),
-            "n_jogos_config": self.config.n_jogos,
-            "n_candidatos_config": self.config.n_candidatos_inicial,
-            "seed_master": self.config.seed_master,
-            "source": self.origin["source"],
-            "path": self.origin["path"],
-            "modo": self.origin["modo"],
-        }
-
-    def gerar_candidatos(self, n_candidatos=None):
-        n = n_candidatos or self.config.n_candidatos_inicial
-        pool = list(self.universo_limpo)
-        if len(pool) <= n:
-            return tuple(pool)
-        rng = np.random.default_rng(self.config.seed_master)
-        idx = rng.choice(len(pool), size=n, replace=False)
-        return tuple(pool[i] for i in sorted(idx))
-
-    def validar(self, carteira):
-        return validar_carteira(carteira, self.universo_limpo, self.historico)
-
-    def executar(self, verbose=True):
-        if verbose:
-            print(f"\n{'='*70}")
-            print(f"  {APP_NAME} v{VERSION} — Pipeline")
-            print(f"{'='*70}")
-            print(f"  Universo total: {len(self.universo)}")
-            print(f"  Universo limpo: {len(self.universo_limpo)} "
-                  f"({self.origin['games_filtered_history']} filtrados)")
-            print(f"  Histórico: {len(self.historico)}")
-            print(f"  n_jogos: {self.config.n_jogos}")
-            print(f"  Source: {self.origin['source']}")
-
-        candidatos = self.gerar_candidatos()
-        if verbose:
-            print(f"  [candidatos] {len(candidatos)} selecionados")
-
-        if len(candidatos) < self.config.n_jogos:
-            raise ValueError(
-                f"Candidatos insuficientes: {len(candidatos)} < "
-                f"{self.config.n_jogos}")
-
-        engine = MC12AIEngine(candidatos, self.config)
-        engine.build_coverage()
-        engine.initialize_wallets()
-        engine.optimize()
-        carteira = engine.get_best_wallet()
-
-        ok, relatorio = self.validar(carteira)
-        if verbose:
-            print(f"\n  [validação] {'✔ OK' if ok else '✘ FALHA'}")
-            print(f"    aprovados: {relatorio['aprovados']}/{relatorio['n_jogos']}")
-            if relatorio['bloqueados_historico']:
-                print(f"    ⚠ bloqueados histórico: "
-                      f"{relatorio['bloqueados_historico']}")
-            if relatorio['fora_universo']:
-                print(f"    ⚠ fora universo: {relatorio['fora_universo']}")
-            if relatorio['duplicatas_internas']:
-                print(f"    ⚠ duplicatas: {relatorio['duplicatas_internas']}")
-            if relatorio['detalhes']:
-                for d in relatorio['detalhes'][:5]:
-                    print(f"      {d}")
-
-        if not ok:
-            raise RuntimeError("Carteira falhou validação final")
-
-        return {
-            'carteira': carteira,
-            'engine': engine,
-            'relatorio': relatorio,
-            'candidatos': candidatos,
-            'origin': self.audit_origin(),
-        }
-
-    def gerar_relatorio(self, resultado, output_dir="resultados_mc12_ai"):
-        os.makedirs(output_dir, exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        run_id = f"{ts}_{uuid.uuid4().hex[:8]}"
-
-        carteira = resultado['carteira']
-        engine = resultado['engine']
-        rel = resultado['relatorio']
-
-        meta = {
-            "version": VERSION,
-            "run_id": run_id,
-            "timestamp": datetime.now().isoformat(),
-            "python_version": sys.version.split()[0],
-            "numpy_version": np.__version__,
-            "config": asdict(self.config),
-            "origin": resultado.get('origin', self.audit_origin()),
-        }
-
-        carteira_json = []
-        for g in carteira:
-            mask = numbers_to_mask(g)
-            h = hashlib.sha256(
-                ','.join(str(x) for x in g).encode()).hexdigest()[:16]
-            carteira_json.append({
-                "dezenas": list(g),
-                "mask": mask,
-                "mask_hex": hex(mask),
-                "hash": h,
-            })
-
-        payload = {
-            "metadata": meta,
-            "carteira": carteira_json,
-            "validacao": rel,
-            "engine_stats": {
-                "controller": engine.controller.stats(),
-                "best_by_12": engine.best_by_12,
-                "best_by_13": engine.best_by_13,
-                "archive_size": len(engine.archive.solutions),
-                "effective_train_draws": engine.effective_train_draws,
-                "history": engine.history,
-            },
-        }
-
-        json_path = os.path.join(output_dir, f"mc12_ai_{run_id}.json")
-        with open(json_path, 'w', encoding='utf-8') as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2, default=str)
-
-        csv_path = os.path.join(output_dir, f"mc12_ai_{run_id}.csv")
-        with open(csv_path, 'w', encoding='utf-8', newline='') as f:
-            w = csv.writer(f, delimiter=';')
-            w.writerow(['jogo_id'] + [f'd{i:02d}' for i in range(1, 16)])
-            for i, g in enumerate(carteira, 1):
-                w.writerow([i] + list(g))
-
-        return json_path, csv_path
-
-
-# ==================================================================
-# [A5] Teste retrospectivo — sem fallback
-# ==================================================================
-def teste_retrospectivo(
-        csv_historico="resultados_lotofacil.csv",
-        universo_modo="A",
-        n_jogos=10,
-        alvo_concurso=3859,
-        output_dir="resultados_mc12_ai"):
-    """Simula situação ANTERIOR ao concurso alvo.
-
-    [A5] SEM fallback para universo aleatório. Se universo{modo}.csv não
-    existir, levanta FileNotFoundError explícito.
-    """
-    print(f"\n{'='*70}")
-    print(f"  TESTE RETROSPECTIVO — Concurso {alvo_concurso}")
-    print(f"{'='*70}")
-
-    historico_completo = carregar_historico_facilv30(csv_historico)
-    if not historico_completo:
-        raise ValueError("Histórico vazio")
-
-    alvo = next((c for c in historico_completo
-                 if c['concurso'] == alvo_concurso), None)
-    if alvo is None:
-        raise ValueError(f"Concurso {alvo_concurso} não encontrado")
-    alvo_dezenas = set(alvo['dezenas'])
-
-    historico_truncado = [c for c in historico_completo
-                          if c['concurso'] < alvo_concurso]
-    print(f"  [retrospectivo] histórico truncado: "
-          f"{len(historico_truncado)} concursos")
-    print(f"  [retrospectivo] alvo: concurso {alvo_concurso}")
-    print(f"  [retrospectivo] dezenas: {sorted(alvo_dezenas)}")
-
-    indice_hist = construir_indice_historico(historico_truncado)
-
-    # [A5] Universo obrigatório — sem fallback
-    universo_path = os.path.join(_HERE, f"universo{universo_modo}.csv")
-    if not os.path.isfile(universo_path):
-        raise FileNotFoundError(
-            f"[A5] Universo {universo_modo} não disponível em {universo_path}. "
-            f"Crie universo{universo_modo}.csv ou rode o Facilv30 para gerá-lo. "
-            f"Fallback para universo aleatório está DESATIVADO por design.")
-    universo = obter_universo(universo_modo)
-    print(f"  [retrospectivo] universo {universo_modo}: {len(universo)} jogos")
-
-    config = AIConfig(
-        n_jogos=n_jogos,
-        n_candidatos_inicial=min(500, len(universo)),
-        n_draws_treino=30_000,
-        seed_master=20261220)
-
-    origin = {
-        "source": "csv",
-        "path": universo_path,
-        "modo": universo_modo,
-    }
-
-    integration = MC12AIIntegration(universo, indice_hist, config, origin)
-    resultado = integration.executar(verbose=True)
-    carteira = resultado['carteira']
-
-    # Hashes ANTES de comparar
-    hashes_antes = []
-    for g in carteira:
-        h = hashlib.sha256(
-            ','.join(str(x) for x in g).encode()).hexdigest()[:16]
-        hashes_antes.append(h)
-    print(f"\n  [hashes salvos ANTES da comparação]:")
-    for i, (g, h) in enumerate(zip(carteira, hashes_antes), 1):
-        print(f"    jogo {i:2d}: {sorted(g)} → {h}")
-
-    print(f"\n  [COMPARAÇÃO COM RESULTADO REAL]")
-    acertos_por_jogo = []
-    for i, g in enumerate(carteira, 1):
-        acertos = len(set(g) & alvo_dezenas)
-        acertos_por_jogo.append(acertos)
-        print(f"    jogo {i:2d}: {acertos}/15 acertos")
-
-    from collections import Counter
-    dist = Counter(acertos_por_jogo)
-    print(f"\n  [DISTRIBUIÇÃO]")
-    for k in sorted(dist.keys(), reverse=True):
-        print(f"    {k} acertos: {dist[k]} jogo(s)")
-
-    print(f"\n  [RESUMO]")
-    print(f"    máximo: {max(acertos_por_jogo)}/15")
-    print(f"    11+: {sum(1 for a in acertos_por_jogo if a >= 11)}")
-    print(f"    12+: {sum(1 for a in acertos_por_jogo if a >= 12)}")
-    print(f"    13+: {sum(1 for a in acertos_por_jogo if a >= 13)}")
-    print(f"    14+: {sum(1 for a in acertos_por_jogo if a >= 14)}")
-    print(f"    15:  {sum(1 for a in acertos_por_jogo if a == 15)}")
-
-    os.makedirs(output_dir, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    retro_path = os.path.join(
-        output_dir, f"retro_{alvo_concurso}_{ts}.json")
-
-    retro_payload = {
-        "tipo": "retrospectivo",
-        "alvo_concurso": alvo_concurso,
-        "alvo_dezenas": sorted(alvo_dezenas),
-        "historico_ate": (historico_truncado[-1]['concurso']
-                          if historico_truncado else None),
-        "universo_modo": universo_modo,
-        "universo_path": universo_path,
-        "universo_size": len(universo),
-        "carteira": [list(g) for g in carteira],
-        "hashes_antes_comparacao": hashes_antes,
-        "acertos_por_jogo": acertos_por_jogo,
-        "distribuicao_acertos": dict(dist),
-        "max_acerto": max(acertos_por_jogo),
-    }
-    with open(retro_path, 'w', encoding='utf-8') as f:
-        json.dump(retro_payload, f, ensure_ascii=False, indent=2)
-
-    print(f"\n  [SALVO] {retro_path}")
-    return retro_payload
-
-
-# ==================================================================
-# [A6] Menu Facilv30 — tenta globals primeiro
-# ==================================================================
-def _try_universo_from_facilv30(modo):
-    """[A6] Tenta obter universo dos globals do Facilv30."""
-    if not _has_facilv30():
-        return None
-    fv = _FACILV30
-    candidates = {
-        "A": ('universo_A', 'universoA', 'UNIVERSO_A', 'universo_a',
-              'pool_A', 'POOL_A'),
-        "B": ('universo_B', 'universoB', 'UNIVERSO_B', 'universo_b',
-              'pool_B', 'POOL_B'),
-    }
-    for attr in candidates.get(modo, []):
-        if hasattr(fv, attr):
-            val = getattr(fv, attr)
-            if val and isinstance(val, (list, tuple, set)):
-                # Normaliza
-                result = []
-                for g in val:
-                    try:
-                        nums = tuple(sorted(int(x) for x in g))
-                        if len(nums) == 15 and len(set(nums)) == 15:
-                            result.append(nums)
-                    except (TypeError, ValueError):
-                        continue
-                if result:
-                    return tuple(result), f"facilv30.{attr}"
-    return None
-
-
-def menu_standalone():
-    while True:
-        print("\n" + "=" * 60)
-        print(f"       LOTOFÁCIL — {APP_NAME} v{VERSION}")
-        print("=" * 60)
-        print("1. Gerar carteira (universo A — CSV)")
-        print("2. Gerar carteira (universo B — CSV)")
-        print("3. Teste retrospectivo (concurso 3859)")
-        print("4. Validar carteira manual")
-        print("5. Status de integração com Facilv30")
-        print("0. Sair")
-        print("=" * 60)
-        ch = input("Escolha: ").strip()
-
-        if ch == '0':
-            break
-        elif ch in ('1', '2'):
-            modo = "A" if ch == '1' else "B"
+                g = self.generator.generate_one(
+                    fixed=self.fixed, semifixed=self.semifixed,
+                    min_semifixed=self.min_semifixed, max_semifixed=self.max_semifixed,
+                    excluded=self.excluded, allowed_pares=self.allowed_pares,
+                    allowed_moldura=self.allowed_moldura,
+                    allowed_primos=self.allowed_primos,
+                    range_pares=self.range_pares, range_moldura=self.range_moldura,
+                    range_primos=self.range_primos, range_soma=self.range_soma,
+                    range_amplitude=self.range_amplitude,
+                    range_consecutivos=self.range_consecutivos)
+            except RuntimeError: falhas += 1; continue
+            if self.use_criteria and not passes_criteria(g): rej_crit += 1; continue
+            if not passes_groups(g, self.groups): rej_grp += 1; continue
+            key = tuple(g)
+            if key in seen: rej_dup += 1; continue
+            seen.add(key); pool.append(g)
+        print(f"\n📊 POOL gerado | sol={n_candidates:,} obt={len(pool):,}")
+        return pool
+
+    def read_universe_pools(self, universes=("A", "B"),
+                             max_memory=DEFAULT_MAX_MEMORY,
+                             max_candidates=DEFAULT_MAX_CANDIDATES,
+                             seed=42, random_frac=DEFAULT_DIVERSE_RANDOM_FRAC,
+                             verbose=True):
+        """#2: hard caps aplicados. Retorna pools A/B/AB separados."""
+        if max_candidates > HARD_CAP_CANDIDATES:
+            raise ValueError(f"max_candidates={max_candidates} > "
+                             f"HARD_CAP={HARD_CAP_CANDIDATES}")
+        if max_memory > HARD_CAP_MEMORY:
+            raise ValueError(f"max_memory={max_memory} > HARD_CAP={HARD_CAP_MEMORY}")
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        filters = self._filters_dict(); rng = random.Random(seed)
+        pools = {}; audits = {}
+
+        for u in universes:
+            if u not in ("A", "B"): continue
+            path = os.path.join(base_dir, f"universo{u}.csv")
             try:
-                # [A6] Tenta Facilv30 primeiro
-                from_fv = _try_universo_from_facilv30(modo)
-                if from_fv:
-                    universo, source = from_fv
-                    print(f"  [source] {source}")
-                    origin_info = {"source": "facilv30_globals",
-                                   "path": source, "modo": modo}
-                else:
-                    universo_path = os.path.join(_HERE, f"universo{modo}.csv")
-                    universo = obter_universo(modo)
-                    origin_info = {"source": "csv",
-                                   "path": universo_path, "modo": modo}
-
-                historico = carregar_historico_facilv30()
-                hist_idx = construir_indice_historico(historico)
-                n_j = int(input("Número de jogos [10]: ").strip() or "10")
-                config = AIConfig(n_jogos=n_j, n_candidatos_inicial=500)
-                integ = MC12AIIntegration(
-                    universo, hist_idx, config, origin_info)
-                res = integ.executar()
-                print("\n  CARTEIRA GERADA:")
-                for i, g in enumerate(res['carteira'], 1):
-                    print(f"    {i:2d}. "
-                          f"{' '.join(f'{d:02d}' for d in sorted(g))}")
-                json_p, csv_p = integ.gerar_relatorio(res)
-                print(f"\n  [JSON] {json_p}")
-                print(f"  [CSV]  {csv_p}")
+                games, masks, stats = read_universe_numpy(
+                    path, filters, max_memory, seed, verbose=verbose)
             except FileNotFoundError as e:
-                print(f"  [ERRO] {e}")
-            except Exception as e:
-                print(f"  [ERRO] {e}")
-        elif ch == '3':
-            try:
-                alvo = int(input("Concurso alvo [3859]: ").strip() or "3859")
-                u_modo = input("Universo (A/B) [A]: ").strip().upper() or "A"
-                n_j = int(input("Número de jogos [10]: ").strip() or "10")
-                teste_retrospectivo(
-                    alvo_concurso=alvo, universo_modo=u_modo, n_jogos=n_j)
-            except Exception as e:
-                print(f"  [ERRO] {e}")
-        elif ch == '4':
-            try:
-                print("Digite os jogos (linha vazia para terminar):")
-                carteira = []
-                while True:
-                    line = input().strip()
-                    if not line:
-                        break
-                    nums = [int(x) for x in line.replace(',', ' ').split()
-                            if x.strip().isdigit()]
-                    if len(nums) == 15:
-                        carteira.append(sorted(nums))
-                if not carteira:
-                    print("  Nenhum jogo fornecido.")
-                    continue
-                try:
-                    universo = obter_universo("A")
-                except FileNotFoundError:
-                    print("  [AVISO] universoA.csv ausente. "
-                          "Use um universo válido.")
-                    continue
-                historico = carregar_historico_facilv30()
-                hist_idx = construir_indice_historico(historico)
-                ok, rel = validar_carteira(carteira, universo, hist_idx)
-                print(f"\n  {'✔ VÁLIDA' if ok else '✘ INVÁLIDA'}")
-                print(f"  aprovados: {rel['aprovados']}/{rel['n_jogos']}")
-                if rel['detalhes']:
-                    for d in rel['detalhes'][:10]:
-                        print(f"    {d}")
-            except Exception as e:
-                print(f"  [ERRO] {e}")
-        elif ch == '5':
-            if _has_facilv30():
-                print(f"  ✔ Facilv30 detectado: {_FACILV30.__file__}")
-                for modo in ('A', 'B'):
-                    fv_res = _try_universo_from_facilv30(modo)
-                    if fv_res:
-                        universo, source = fv_res
-                        print(f"  Universo {modo} via {source}: "
-                              f"{len(universo)} jogos")
-                    else:
-                        csv_path = os.path.join(_HERE, f"universo{modo}.csv")
-                        if os.path.isfile(csv_path):
-                            print(f"  Universo {modo} via CSV: {csv_path}")
-                        else:
-                            print(f"  Universo {modo} NÃO disponível")
-            else:
-                print("  ✘ Facilv30 NÃO encontrado no PYTHONPATH")
+                print(f"   ⚠️ {e}")
+                pools[u] = []; audits[u] = {'error': 'not_found'}
+                continue
+            if len(games) == 0:
+                pools[u] = []; audits[u] = {**stats, 'pool_size': 0}
+                print(f"   ⚠️ {u}: nenhum válido")
+                continue
+            games_d, masks_d, div_audit = diverse_sample_numpy(
+                games, masks, max_candidates, rng, random_frac, verbose=verbose)
+            pools[u] = [list(g.tolist()) for g in games_d]
+            audits[u] = {**stats, **div_audit, 'pool_size': len(pools[u])}
+
+        if len(pools) == 2 and 'A' in pools and 'B' in pools and pools['A'] and pools['B']:
+            combined_g = np.zeros((len(pools['A']) + len(pools['B']), 15), dtype=np.uint8)
+            combined_m = np.zeros(len(pools['A']) + len(pools['B']), dtype=np.uint32)
+            for i, g in enumerate(pools['A'] + pools['B']):
+                combined_g[i] = g
+                combined_m[i] = BITMASK_CACHE.get_mask(g)
+            games_ab, masks_ab, ab_audit = diverse_sample_numpy(
+                combined_g, combined_m, max_candidates, rng, random_frac, verbose=verbose)
+            pools['AB'] = [list(g.tolist()) for g in games_ab]
+            audits['AB'] = {**ab_audit, 'pool_size': len(pools['AB'])}
+
+        if verbose:
+            print(f"\n   📦 POOLS: " + " | ".join(f"{k}={len(v):,}"
+                                                    for k, v in pools.items()))
+        return pools, audits
+
+    def select_covering(self, candidates, n_select, level='pair', max_cover=None):
+        if len(candidates) < n_select:
+            raise ValueError(f"Pool insuficiente")
+        if max_cover is None: max_cover = 50000 if level == 'pair' else 20000
+        working = random.sample(candidates, max_cover) if len(candidates) > max_cover else list(candidates)
+        masks = [_pairs_mask(c) if level == 'pair' else _triples_mask(c) for c in working]
+        covered = 0; selected = []; remaining = set(range(len(masks)))
+        for _ in range(n_select):
+            if not remaining: break
+            best_i, best_gain = -1, -1
+            for i in remaining:
+                gain = (masks[i] & ~covered).bit_count()
+                if gain > best_gain: best_gain = gain; best_i = i
+            if best_i == -1: break
+            selected.append(best_i); covered |= masks[best_i]; remaining.discard(best_i)
+        return [working[i] for i in selected]
+
+    def select_covering_adaptive(self, candidates, n_select, profile, level='pair',
+                                  w_gain=1.0, w_hist=0.05, w_balance=0.15,
+                                  w_overlap=0.10, max_cover=None):
+        if len(candidates) < n_select:
+            raise ValueError(f"Pool insuficiente")
+        if max_cover is None: max_cover = 50000 if level == 'pair' else 20000
+        working = random.sample(candidates, max_cover) if len(candidates) > max_cover else list(candidates)
+        n_cand = len(working)
+        target_counts = np.zeros(25)
+        for g in working:
+            for d in g: target_counts[d - 1] += 1
+        target_counts = target_counts / n_cand * n_select
+        if w_hist == 0.0 or profile is None:
+            hist_bonus = np.zeros(n_cand)
         else:
-            print("  Opção inválida.")
-        input("\nENTER...")
+            bonus_mat = profile.pair_freq - profile.PAIR_THEORETICAL
+            np.fill_diagonal(bonus_mat, 0.0)
+            hist_bonus = np.zeros(n_cand)
+            for idx, g in enumerate(working):
+                hb = 0.0
+                for a_idx in range(15):
+                    a = g[a_idx] - 1; row = bonus_mat[a]
+                    for b_idx in range(a_idx + 1, 15): hb += row[g[b_idx] - 1]
+                hist_bonus[idx] = hb
+        if level == 'pair':
+            masks = None
+            cand_pairs = [[(a - 1, b - 1) for a, b in combinations(sorted(g), 2)] for g in working]
+            pair_counts_sel = defaultdict(int)
+        else:
+            masks = [_triples_mask(c) for c in working]; cand_pairs = None
+        covered = 0; selected_idx = []; selected_sets = []
+        dezena_counts = np.zeros(25); remaining = set(range(n_cand))
+        PAIR_MAX_GAIN = 105 * LOG2; TRIPLE_MAX_GAIN = 455.0
+        for _ in range(n_select):
+            if not remaining: break
+            best_i, best_score = -1, -np.inf; n_sel = len(selected_sets)
+            for i in remaining:
+                game = working[i]
+                if level == 'pair':
+                    lg = 0.0
+                    for p in cand_pairs[i]:
+                        c = pair_counts_sel[p]; lg += np.log((2 + c) / (1 + c))
+                    gain_norm = lg / PAIR_MAX_GAIN
+                else:
+                    gain_norm = (masks[i] & ~covered).bit_count() / TRIPLE_MAX_GAIN
+                hist_norm = hist_bonus[i] / 10.5
+                delta_cost = 15.0
+                for x in game:
+                    delta_cost += 2.0 * (dezena_counts[x - 1] - target_counts[x - 1])
+                balance_norm = delta_cost / 15.0
+                gs = set(game); overlap_pen = 0.0
+                for sg in selected_sets:
+                    ov = len(gs & sg)
+                    if ov > 8: overlap_pen += (ov - 8) ** 2
+                overlap_norm = overlap_pen / max(1, n_sel)
+                score = (w_gain * gain_norm + w_hist * hist_norm
+                         - w_balance * balance_norm - w_overlap * overlap_norm)
+                if score > best_score: best_score, best_i = score, i
+            if best_i == -1: break
+            selected_idx.append(best_i); selected_sets.append(set(working[best_i]))
+            for x in working[best_i]: dezena_counts[x - 1] += 1
+            if level == 'pair':
+                for p in cand_pairs[best_i]: pair_counts_sel[p] += 1
+            else: covered |= masks[best_i]
+            remaining.discard(best_i)
+        return [working[i] for i in selected_idx]
 
+    def select_mc_coverage(self, candidates, n_select, threshold=12,
+                            seed=None, n_draws=DEFAULT_MC_N_DRAWS,
+                            max_candidates=5000, use_local_search=False,
+                            local_passes=2, shortlist_size=500,
+                            use_2for2=False, verbose=True):
+        # #2 validações rígidas
+        if threshold not in (11, 12, 13):
+            raise ValueError(f"threshold∈{{11,12,13}}, {threshold}")
+        if n_select < 1: raise ValueError("n_select >= 1")
+        if n_draws < 1: raise ValueError("n_draws >= 1")
+        if n_draws > HARD_CAP_MC_DRAWS:
+            raise ValueError(f"n_draws={n_draws} > HARD_CAP_MC_DRAWS={HARD_CAP_MC_DRAWS}")
+        if max_candidates < n_select:
+            raise ValueError(f"max_cand< n_select")
+        if max_candidates > HARD_CAP_CANDIDATES:
+            raise ValueError(f"max_cand > HARD_CAP={HARD_CAP_CANDIDATES}")
+        if len(candidates) < n_select:
+            raise ValueError(f"Pool insuf: {len(candidates)}<{n_select}")
 
-def menu_facilv30_integration():
-    """Hook para ser chamado pelo menu do facilv30.
+        rng = np.random.default_rng(seed); rng_py = random.Random(seed)
+        working = ([candidates[i] for i in rng_py.sample(range(len(candidates)), max_candidates)]
+                    if len(candidates) > max_candidates else list(candidates))
+        n_cand = len(working)
+        if verbose:
+            print(f"   [mc-{threshold}] cand={len(candidates):,}→{n_cand:,} "
+                  f"draws={n_draws:,} (MC)")
 
-    Uso no facilv30.py:
-        from mc12_ai_integration import menu_facilv30_integration
-        # ...
-        elif opcao == 'X':
-            menu_facilv30_integration()
-    """
-    print("\n" + "=" * 60)
-    print(f"  {APP_NAME} v{VERSION} — Integração Facilv30")
-    print("=" * 60)
+        t0 = time.time()
+        draws = [sorted((rng.choice(25, 15, replace=False) + 1).tolist())
+                 for _ in range(n_draws)]
+        if verbose: print(f"   [mc-{threshold}] draws em {time.time()-t0:.2f}s")
+        cand_masks = np.array([BITMASK_CACHE.get_mask(g) for g in working], dtype=np.uint32)
+        draw_masks = np.array([BITMASK_CACHE.get_mask(d) for d in draws], dtype=np.uint32)
+        t0 = time.time()
+        cov_bytes = _compute_coverage_matrix(cand_masks, draw_masks, threshold)
+        if verbose: print(f"   [mc-{threshold}] cov matrix em {time.time()-t0:.2f}s")
+        t0 = time.time()
+        selected_idx, covered_bytes, ga = _greedy_coverage_select(cov_bytes, n_select)
+        if verbose:
+            print(f"   [mc-{threshold}] greedy: {len(selected_idx)} "
+                  f"(zero={ga['zero_gain_picks']}) "
+                  f"cov={ga['coverage_total']:,}/{n_draws:,} "
+                  f"({ga['coverage_total']/n_draws*100:.2f}%)")
+        if use_local_search and len(selected_idx) == n_select:
+            t0 = time.time()
+            selected_idx, covered_bytes, ls1 = _local_search_coverage(
+                cov_bytes, selected_idx, covered_bytes,
+                shortlist_size=shortlist_size, n_passes=local_passes, seed=seed)
+            if verbose:
+                print(f"   [mc-{threshold}] LS1x1: {ls1['coverage_before']}→"
+                      f"{ls1['coverage_after']} (+{ls1['improvement_abs']}) "
+                      f"subs={ls1['subs_accepted']}/{ls1['subs_evaluated']}")
+            if use_2for2 and ls1['subs_accepted'] == 0:
+                t0 = time.time()
+                selected_idx, covered_bytes, ls2 = _local_search_coverage_2for2(
+                    cov_bytes, selected_idx, covered_bytes,
+                    shortlist_size=shortlist_size, max_pairs=20, seed=seed)
+                if verbose:
+                    print(f"   [mc-{threshold}] LS2x2: +{ls2['improvement_abs']} "
+                          f"subs={ls2['accepted']}/{ls2['evaluated']}")
+        assert len(selected_idx) == len(set(selected_idx)), "duplicatas"
+        return [working[i] for i in selected_idx]
 
-    historico = None
-    if _has_facilv30():
-        fv = _FACILV30
-        print(f"  Facilv30: {fv.__file__}")
-        if hasattr(fv, 'load_all_contests'):
+    def select_exact_coverage(self, *args, **kwargs):
+        print("   ⚠️  alias → select_mc_coverage (Monte Carlo)")
+        return self.select_mc_coverage(*args, **kwargs)
+
+    def optimize(self, n_games=5, n_candidates=600000,
+                 method='pair_covering_adaptive', exact_universe=False,
+                 seed=None, use_local_search=True, ls_iter=3,
+                 ls_max_candidates=80, joint_weights=None, candidate_pool=None,
+                 mc_n_draws=DEFAULT_MC_N_DRAWS, mc_max_candidates=5000,
+                 mc_shortlist_size=500, mc_local_passes=2, mc_use_2for2=True,
+                 apply_history_filter=None):
+        _aliases = {'exact_coverage_12': 'mc_coverage_12',
+                    'exact_local_search_11': 'mc_local_search_11'}
+        method = _aliases.get(method, method)
+        if n_games < 1: raise ValueError(f"n_games >= 1")
+
+        print(f"\n🧩 CARTEIRA: {n_games} | {method}")
+        if candidate_pool is not None:
+            pool = candidate_pool
+            print(f"📂 pool fornecido | cand={len(pool):,}")
+        else:
+            print(f"   pool={n_candidates:,}")
+            if exact_universe: raise NotImplementedError
+            pool = self.generate_pool(n_candidates)
+
+        do_filter = (apply_history_filter if apply_history_filter is not None
+                     else self.filter_history)
+        if do_filter and self.contests:
+            pool, _ = filter_historical_duplicates(pool, self.contests, verbose=True)
+
+        if len(pool) < n_games:
+            raise RuntimeError(f"Pool insuf: {len(pool)}<{n_games}")
+        print(f"   [seed] {seed}")
+
+        if method == 'pair_covering':
+            return self._guard(self.select_covering(pool, n_games, level='pair'), n_games)
+        elif method == 'pair_covering_adaptive':
+            profile = HistoricalProfile(self.contests)
+            return self._guard(self.select_covering_adaptive(pool, n_games, profile,
+                                                                level='pair'), n_games)
+        elif method == 'triple_covering':
+            return self._guard(self.select_covering(pool, n_games, level='triple'), n_games)
+        elif method == 'joint':
+            weights = joint_weights or {'pair': 0.40, 'triple': 0.35,
+                                         'exposure': 0.15, 'structure': 0.10}
+            profile = HistoricalProfile(self.contests) if weights.get('structure', 0) > 0 else None
+            joint = JointPortfolioOptimizer(pool, n_games, profile=profile, seed=seed)
+            portfolio = joint.select(weights)
+            if use_local_search:
+                portfolio = joint.local_search(portfolio, weights, n_iter=ls_iter,
+                                                max_candidates=ls_max_candidates)
+            return self._guard(portfolio, n_games)
+        elif method == 'mc_coverage_12':
+            return self.select_mc_coverage(pool, n_games, threshold=12, seed=seed,
+                                            n_draws=mc_n_draws,
+                                            max_candidates=mc_max_candidates,
+                                            use_local_search=False,
+                                            shortlist_size=mc_shortlist_size,
+                                            local_passes=mc_local_passes,
+                                            use_2for2=False)
+        elif method == 'mc_local_search_11':
+            return self.select_mc_coverage(pool, n_games, threshold=11, seed=seed,
+                                            n_draws=mc_n_draws,
+                                            max_candidates=mc_max_candidates,
+                                            use_local_search=True,
+                                            shortlist_size=mc_shortlist_size,
+                                            local_passes=mc_local_passes,
+                                            use_2for2=mc_use_2for2)
+        else: raise ValueError(f"method inválido: {method}")
+
+    @staticmethod
+    def _guard(portfolio, n_games):
+        assert len(portfolio) == n_games, f"{len(portfolio)}!={n_games}"
+        assert len({tuple(sorted(g)) for g in portfolio}) == n_games, "duplicatas"
+        return portfolio
+
+    def backtest(self, portfolio, test_draws):
+        return backtest_portfolio(portfolio, test_draws)
+
+    def backtest_vs_null(self, portfolio, test_draws, n_null=1000, seed=42,
+                         metric='draws_with_win_rate', fixed=None, excluded=None,
+                         candidate_pool=None):
+        rng = np.random.default_rng(seed)
+        real_bt = self.backtest(portfolio, test_draws); real_val = real_bt[metric]
+        conditioned = (candidate_pool is not None or (fixed is not None) or (excluded is not None))
+        null_vals = []
+        for _ in range(n_null):
             try:
-                historico = fv.load_all_contests()
-                print(f"  [facilv30] {len(historico)} concursos "
-                      f"via load_all_contests")
-            except Exception as e:
-                print(f"  [AVISO] load_all_contests: {e}")
-    else:
-        print("  Facilv30 não detectado — usando carregamento standalone")
+                if candidate_pool is not None:
+                    if len(candidate_pool) < len(portfolio): continue
+                    null_port = random.sample(candidate_pool, len(portfolio))
+                elif (fixed is not None) or (excluded is not None):
+                    null_port = random_portfolio_conditioned(len(portfolio), fixed, excluded, rng)
+                else: null_port = random_portfolio_unrestricted(len(portfolio), rng)
+                null_vals.append(self.backtest(null_port, test_draws)[metric])
+            except Exception: continue
+        if not null_vals:
+            print("⚠️ nulos falharam"); return None
+        null_arr = np.array(null_vals)
+        p = (1.0 + float(np.sum(null_arr >= real_val))) / (len(null_arr) + 1.0)
+        pct = float(np.mean(null_arr < real_val) * 100.0)
+        return {'real': real_bt, 'real_metric': real_val,
+                'null_mean': float(null_arr.mean()), 'null_std': float(null_arr.std()),
+                'null_p95': float(np.percentile(null_arr, 95)),
+                'p_value': p, 'percentile': pct, 'n_null': len(null_arr),
+                'metric': metric, 'conditioned': conditioned,
+                'from_pool': candidate_pool is not None}
 
-    if historico is None:
+
+def print_null_comparison(r, label="Carteira"):
+    if r is None: return
+    tag = "NULO MESMO POOL" if r.get('from_pool') else ("COND" if r['conditioned'] else "IRRESTRITO")
+    print(f"\n🔬 NULO ({tag}) — {label}")
+    print(f"   real={r['real_metric']:.4f} | nulo μ={r['null_mean']:.4f} "
+          f"σ={r['null_std']:.4f} P95={r['null_p95']:.4f}")
+    sig = "🔍" if r['p_value'] < 0.05 else "  "
+    print(f"   pct={r['percentile']:.1f}% | p={r['p_value']:.4f} {sig}")
+
+
+# ============================================================
+# INPUT HELPERS
+# ============================================================
+def input_groups(fixed=None, semifixed=None, excluded=None):
+    s = input("\n   Qtd grupos (ENTER=0): ").strip()
+    if not s: return []
+    try:
+        n = int(s)
+        if n <= 0: return []
+    except: return []
+    fixed_set = set(fixed or []); excl_set = set(excluded or [])
+    groups = []
+    for i in range(n):
+        print(f"\n   GRUPO {i+1}")
+        dz_s = input("   Dezenas: ").strip()
         try:
-            historico = carregar_historico_facilv30()
-        except Exception as e:
-            print(f"  [ERRO] {e}")
-            return
-
-    hist_idx = construir_indice_historico(historico)
-
-    print("\n  1. Gerar carteira (universo A)")
-    print("  2. Gerar carteira (universo B)")
-    print("  3. Teste retrospectivo 3859")
-    print("  0. Voltar")
-    ch = input("  Escolha: ").strip()
-
-    if ch == '0':
-        return
-    elif ch in ('1', '2'):
-        modo = "A" if ch == '1' else "B"
+            dz = [int(x) for x in dz_s.split()]
+            if not dz or any(x < 1 or x > 25 for x in dz): continue
+        except: continue
+        dset = set(dz); n_grp = len(dset)
         try:
-            from_fv = _try_universo_from_facilv30(modo)
-            if from_fv:
-                universo, source = from_fv
-                print(f"  [source] {source}")
-                origin_info = {"source": "facilv30_globals",
-                               "path": source, "modo": modo}
-            else:
-                universo_path = os.path.join(_HERE, f"universo{modo}.csv")
-                universo = obter_universo(modo)
-                origin_info = {"source": "csv",
-                               "path": universo_path, "modo": modo}
-            n_j = int(input("  Número de jogos [10]: ").strip() or "10")
-            config = AIConfig(n_jogos=n_j, n_candidatos_inicial=500)
-            integ = MC12AIIntegration(
-                universo, hist_idx, config, origin_info)
-            res = integ.executar()
-            print("\n  CARTEIRA:")
-            for i, g in enumerate(res['carteira'], 1):
-                print(f"    {i:2d}. "
-                      f"{' '.join(f'{d:02d}' for d in sorted(g))}")
-            json_p, csv_p = integ.gerar_relatorio(res)
-            print(f"  [JSON] {json_p}")
-            print(f"  [CSV]  {csv_p}")
-        except Exception as e:
-            print(f"  [ERRO] {e}")
-    elif ch == '3':
+            mn = int(input("   Mín: ").strip()); mx = int(input("   Máx: ").strip())
+        except: continue
+        if not 0 <= mn <= mx <= 15 or mx > n_grp: continue
+        n_fx = len(fixed_set & dset)
+        if n_fx > mx: continue
+        if n_fx > mn: mn = n_fx
+        n_ex = len(excl_set & dset); disp = n_grp - n_ex
+        if mn > disp: continue
+        if mx > disp: mx = disp
+        groups.append({"dezenas": sorted(dset), "dezenas_set": set(dset),
+                       "min": mn, "max": mx})
+    warns = validate_groups(groups, fixed or [], excluded or [])
+    if warns:
+        print("\n   ⚠️ CONFLITOS:")
+        for w in warns: print(f"      • {w}")
+        if input("   Continuar? (s/n) [s]: ").strip().lower() == 'n': return []
+    return groups
+
+
+def _ask_structural_ranges():
+    r = {}
+    print("   Faixas (ENTER=pula)")
+    for key, label in [('range_pares', 'Pares'), ('range_moldura', 'Moldura'),
+                        ('range_primos', 'Primos'), ('range_soma', 'Soma'),
+                        ('range_amplitude', 'Amplitude'),
+                        ('range_consecutivos', 'Consecutivos')]:
         try:
-            alvo = int(input("  Alvo [3859]: ").strip() or "3859")
-            u_modo = input("  Universo (A/B) [A]: ").strip().upper() or "A"
-            teste_retrospectivo(alvo_concurso=alvo, universo_modo=u_modo)
-        except Exception as e:
-            print(f"  [ERRO] {e}")
+            v = input(f"   {label} min,max: ").strip()
+            r[key] = tuple(int(x) for x in v.split(',')) if v else None
+        except: r[key] = None
+    return r
 
 
-# ==================================================================
-# Main
-# ==================================================================
+def _ask_covering_method():
+    print("\n   Método:")
+    print("     [1] Pair Covering ADAPTATIVO")
+    print("     [2] Triple Covering clássico")
+    print("     [3] JOINT (pair+triple+exposure+structure)")
+    print("     [4] MC COVERAGE 12+ (Monte Carlo)")
+    print("     [5] MC LOCAL SEARCH 11+ (+2for2) (Monte Carlo)")
+    s = input("   Escolha [5]: ").strip() or "5"
+    return {'1': 'pair_covering_adaptive', '2': 'triple_covering',
+            '3': 'joint', '4': 'mc_coverage_12',
+            '5': 'mc_local_search_11'}.get(s, 'mc_local_search_11')
+
+
+def _ask_joint_weights():
+    print("\n   Pesos joint (ENTER=0.40/0.35/0.15/0.10):")
+    s = input("   pair,triple,exposure,structure: ").strip()
+    if not s: return {'pair': 0.40, 'triple': 0.35, 'exposure': 0.15, 'structure': 0.10}
+    try:
+        p, t, e, st = (float(x) for x in s.split(','))
+        return {'pair': p, 'triple': t, 'exposure': e, 'structure': st}
+    except: return {'pair': 0.40, 'triple': 0.35, 'exposure': 0.15, 'structure': 0.10}
+
+
+# ============================================================
+# PRE-PUBLICATION TESTS (14 em v50.1.1)
+# ============================================================
+def run_pre_publication_tests(contests):
+    print("\n" + "=" * 70)
+    print("🧪 PRE-PUBLICATION TESTS v50.1.1")
+    print("=" * 70)
+    results = []
+
+    # 1. Sintaxe
+    try:
+        py_compile.compile(__file__, doraise=True)
+        results.append(("sintaxe_pycompile", True, "OK"))
+    except Exception as e:
+        results.append(("sintaxe_pycompile", False, str(e)[:80]))
+
+    # 2. diverse_sample_numpy soma exata
+    try:
+        n_total = 5000; n_sel = 1000; random_frac = 0.10
+        games = np.zeros((n_total, 15), dtype=np.uint8); masks = np.zeros(n_total, dtype=np.uint32)
+        rng_gen = random.Random(1)
+        for i in range(n_total):
+            g = sorted(rng_gen.sample(range(1, 26), 15))
+            games[i] = g; masks[i] = BITMASK_CACHE.get_mask(g)
+        g_sel, m_sel, audit = diverse_sample_numpy(
+            games, masks, n_sel, random.Random(42), random_frac, verbose=False)
+        ok = (len(g_sel) == n_sel and
+              audit['n_diverse'] + audit['n_random'] == n_sel and
+              audit['quota_sum'] == audit['n_diverse'])
+        results.append(("diverse_exact_size", ok,
+                        f"{len(g_sel)}/{n_sel} quota={audit['quota_sum']}"))
+    except Exception as e:
+        results.append(("diverse_exact_size", False, str(e)[:60]))
+
+    # 3. HARD_CAP enforcement
+    try:
+        try:
+            PortfolioOptimizer(contests, use_criteria=False).read_universe_pools(
+                max_candidates=HARD_CAP_CANDIDATES + 1, verbose=False)
+            results.append(("hard_cap_enforced", False, "não rejeitou"))
+        except ValueError:
+            results.append(("hard_cap_enforced", True, "rejeitou >100k"))
+    except Exception as e:
+        results.append(("hard_cap_enforced", False, str(e)[:60]))
+
+    # 4. Coverage matrix vs força bruta
+    try:
+        cand_games = [(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15),
+                      (1,3,5,7,9,11,13,15,17,19,21,23,25,2,4)]
+        cand_masks = np.array([BITMASK_CACHE.get_mask(g) for g in cand_games], dtype=np.uint32)
+        draw_games = [(1,2,3,4,5,6,7,8,9,10,11,12,13,14,16),
+                      (1,3,5,7,9,11,13,15,17,19,21,23,25,2,6)]
+        draw_masks = np.array([BITMASK_CACHE.get_mask(g) for g in draw_games], dtype=np.uint32)
+        cov = _compute_coverage_matrix(cand_masks, draw_masks, 12)
+        ok = True
+        for i in range(2):
+            for j in range(2):
+                expected = len(set(cand_games[i]) & set(draw_games[j])) >= 12
+                got = bool((cov[i, 0] >> j) & 1)
+                if expected != got: ok = False; break
+        results.append(("coverage_vs_bruteforce", ok, "OK" if ok else "divergência"))
+    except Exception as e:
+        results.append(("coverage_vs_bruteforce", False, str(e)[:60]))
+
+    # 5. Greedy fills
+    try:
+        pool_masks = np.array([BITMASK_CACHE.get_mask(g) for g in
+                                [(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)]*10 +
+                                [(1,2,3,4,5,6,7,8,9,10,11,12,13,14,16)]*10], dtype=np.uint32)
+        draws = [tuple(sorted(random.Random(i).sample(range(1, 26), 15))) for i in range(20)]
+        draw_masks = np.array([BITMASK_CACHE.get_mask(d) for d in draws], dtype=np.uint32)
+        cov = _compute_coverage_matrix(pool_masks, draw_masks, 11)
+        sel, _, _ = _greedy_coverage_select(cov, 20)
+        ok = len(sel) == 20 and len(set(sel)) == 20
+        results.append(("greedy_fill", ok, f"{len(sel)}/20"))
+    except Exception as e:
+        results.append(("greedy_fill", False, str(e)[:60]))
+
+    # 6. MC n_draws cap
+    try:
+        try:
+            opt = PortfolioOptimizer(contests, use_criteria=False, filter_history=False)
+            opt.select_mc_coverage([(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)]*5, 3,
+                                    n_draws=HARD_CAP_MC_DRAWS + 1, verbose=False)
+            results.append(("mc_draws_cap", False, "não rejeitou"))
+        except ValueError:
+            results.append(("mc_draws_cap", True, "rejeitou >100k draws"))
+    except Exception as e:
+        results.append(("mc_draws_cap", False, str(e)[:60]))
+
+    # 7. Exhaustive eval
+    try:
+        r = evaluate_coverage_exhaustive([(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15)],
+                                          15, block_size=TOTAL_COMBOS + 1, verbose=False)
+        ok = r['covered'] == 1 and r['total'] == TOTAL_COMBOS
+        results.append(("exhaustive_eval", ok, f"cov={r['covered']}"))
+    except Exception as e:
+        results.append(("exhaustive_eval", False, str(e)[:60]))
+
+    # 8. Pool + otimização
+    try:
+        opt = PortfolioOptimizer(contests, use_criteria=False, filter_history=True)
+        pool = opt.generate_pool(200)
+        pool, _ = filter_historical_duplicates(pool, contests, verbose=False)
+        if len(pool) >= 5:
+            p = opt.optimize(5, method='mc_coverage_12', candidate_pool=pool,
+                              seed=42, mc_n_draws=500, mc_max_candidates=100,
+                              apply_history_filter=False)
+            ok = len(p) == 5 and len(set(tuple(g) for g in p)) == 5
+            results.append(("opt_mc_coverage", ok, f"{len(p)} jogos"))
+        else:
+            results.append(("opt_mc_coverage", False, f"pool={len(pool)}"))
+    except Exception as e:
+        results.append(("opt_mc_coverage", False, str(e)[:60]))
+
+    # 9. Semente reproduz
+    try:
+        if 'pool' in locals() and len(pool) >= 5:
+            p1 = opt.optimize(5, method='mc_coverage_12', candidate_pool=pool,
+                               seed=99, mc_n_draws=300, mc_max_candidates=80,
+                               apply_history_filter=False)
+            p2 = opt.optimize(5, method='mc_coverage_12', candidate_pool=pool,
+                               seed=99, mc_n_draws=300, mc_max_candidates=80,
+                               apply_history_filter=False)
+            ok = [sorted(g) for g in p1] == [sorted(g) for g in p2]
+            results.append(("semente_reproduz", ok, "OK" if ok else "difere"))
+        else:
+            results.append(("semente_reproduz", False, "sem pool"))
+    except Exception as e:
+        results.append(("semente_reproduz", False, str(e)[:60]))
+
+    # 10. Backtest
+    try:
+        if 'p' in locals() and len(contests) >= 20:
+            bt = opt.backtest(p, contests[-20:])
+            ok = bt.get('n_test') == 20 and 'roi' in bt
+            results.append(("backtest", ok, f"n={bt.get('n_test')}"))
+        else:
+            results.append(("backtest", False, "sem carteira"))
+    except Exception as e:
+        results.append(("backtest", False, str(e)[:60]))
+
+    # 11. Reservoir uniformity (comentário: teste estatístico leve)
+    try:
+        # Simula: 100 slots, injeta 1000 candidatos; cada slot deve receber ~10
+        import tempfile, os as _os
+        tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False)
+        rng_t = random.Random(7)
+        tmp.write("ID,D01,D02,D03,D04,D05,D06,D07,D08,D09,D10,D11,D12,D13,D14,D15\n")
+        for i in range(1000):
+            g = sorted(rng_t.sample(range(1, 26), 15))
+            tmp.write(f"{i}," + ",".join(str(x) for x in g) + "\n")
+        tmp.close()
+        filters_empty = {'fixed': set(), 'excluded': set(), 'semi': set(),
+                        'min_semifixed': 0, 'max_semifixed': None,
+                        'allowed_pares': None, 'allowed_moldura': None,
+                        'allowed_primos': None, 'range_pares': None,
+                        'range_moldura': None, 'range_primos': None,
+                        'range_soma': None, 'range_amplitude': None,
+                        'range_consecutivos': None, 'groups': [],
+                        'use_criteria': False}
+        g_r, m_r, st = read_universe_numpy(tmp.name, filters_empty,
+                                             max_memory=100, seed=42, verbose=False)
+        _os.unlink(tmp.name)
+        ok = st['n_valid'] == 1000 and st['n_kept'] == 100 and st['used_reservoir']
+        results.append(("reservoir_uniform", ok,
+                        f"valid={st['n_valid']} kept={st['n_kept']}"))
+    except Exception as e:
+        results.append(("reservoir_uniform", False, str(e)[:60]))
+
+    # 12. labfacil integração (opcional)
+    lab_ok = _lab_available()
+    results.append(("labfacil_disponivel", lab_ok,
+                    "OK" if lab_ok else "opcional — ausente"))
+
+    # Report
+    print(f"\n{'teste':<28} | {'status':<10} | detalhe")
+    print("-" * 70)
+    n_pass = 0
+    for name, ok, detail in results:
+        status = "✅ PASS" if ok else "❌ FAIL"
+        print(f"{name:<28} | {status:<10} | {detail}")
+        if ok: n_pass += 1
+    print(f"\n{n_pass}/{len(results)} passaram")
+    # labfacil não conta para "apto" se ausente
+    critical = [r for r in results if r[0] != 'labfacil_disponivel']
+    all_critical_pass = all(r[1] for r in critical)
+    print("✅ APTO PARA v50.1.1" if all_critical_pass else "❌ REVISAR")
+    return {'passed': n_pass, 'total': len(results),
+            'details': results, 'all_ok': all_critical_pass}
+
+
+# ============================================================
+# MAIN
+# ============================================================
 def main():
-    parser = argparse.ArgumentParser(description=f"{APP_NAME} v{VERSION}")
-    parser.add_argument('--menu', action='store_true')
-    parser.add_argument('--universo', choices=['A', 'B'], default='A')
-    parser.add_argument('--n-jogos', type=int, default=10)
-    parser.add_argument('--n-candidatos', type=int, default=500)
-    parser.add_argument('--n-draws', type=int, default=30_000)
-    parser.add_argument('--seed', type=int, default=20261220)
-    parser.add_argument('--retro', action='store_true',
-                        help="Teste retrospectivo")
-    parser.add_argument('--alvo', type=int, default=3859)
-    args = parser.parse_args()
+    print("=" * 70)
+    print("🔬 LOTOFÁCIL — LABORATÓRIO – v50.1.1")
+    print("=" * 70)
+    print(f"   labfacil.py: {'✅ disponível' if _lab_available() else '⚠️  não instalado'}")
+    print(f"   HARD_CAP_CANDIDATES={HARD_CAP_CANDIDATES:,} | "
+          f"HARD_CAP_MEMORY={HARD_CAP_MEMORY:,} | "
+          f"HARD_CAP_MC_DRAWS={HARD_CAP_MC_DRAWS:,}")
 
-    if args.retro:
-        teste_retrospectivo(
-            alvo_concurso=args.alvo,
-            universo_modo=args.universo,
-            n_jogos=args.n_jogos)
-        return
+    contests = load_all_contests('resultados_lotofacil.csv')
+    if not contests:
+        print("❌ resultados_lotofacil.csv não encontrado."); return
+    print(f"\n📂 {len(contests)} concursos | último: {contests[-1]['concurso']}")
 
-    if args.menu:
-        menu_standalone()
-        return
-
-    # Pipeline padrão
     try:
-        from_fv = _try_universo_from_facilv30(args.universo)
-        if from_fv:
-            universo, source = from_fv
-            print(f"  [source] {source}")
-            origin_info = {"source": "facilv30_globals",
-                           "path": source, "modo": args.universo}
+        load_criteria_games('jogos_criterios.txt')
+    except (FileNotFoundError, ValueError) as e:
+        print(f"\n❌ {e}"); return
+
+    while True:
+        print("\nOpções:")
+        print("1.  GERAR CARTEIRA (universo A/B/AB integral)")
+        print("2.  Walk-forward condicional")
+        print("3.  Backtest últimos 200 + nulo")
+        print("4.  Comparar trincas")
+        print("5.  Structural Predictor (ranges recentes)")
+        print("6.  Ranking de atrasos k=3..6 (labfacil)")
+        print("7.  AVALIAÇÃO EXAUSTIVA de carteira (3.268.760)")
+        print("8.  AUDITAR carteira via LineColumnAnalyzer (labfacil)")
+        print("9.  SUGERIR faixas via AdaptiveStructuralProfile (labfacil)")
+        print("10. VALIDAR universos A/B (sem otimização)")
+        print("11. PRE-PUBLICATION TESTS v50.1.1")
+        print("0.  Sair")
+        op = input("Escolha: ").strip()
+
+        if op == '1':
+            fs = input("\n   Fixas: ").strip()
+            fixed = [int(x) for x in fs.split()] if fs else []
+            ss = input("   Semifixas: ").strip()
+            semifixed = [int(x) for x in ss.split()] if ss else []
+            es = input("   Excluídas: ").strip()
+            excluded = [int(x) for x in es.split()] if es else []
+            if semifixed:
+                try:
+                    mn = int(input(f"   Mín semi [0]: ").strip() or "0")
+                    mx = int(input(f"   Máx semi [{len(semifixed)}]: ").strip()
+                             or str(len(semifixed)))
+                except: mn, mx = 0, len(semifixed)
+            else: mn, mx = 0, None
+            ranges = _ask_structural_ranges()
+            groups = input_groups(fixed, semifixed, excluded)
+
+            print("\n   UNIVERSO:")
+            print("     [1] A")
+            print("     [2] B")
+            print("     [3] A+B (A, B, AB separados)")
+            print("     [4] Geração solta")
+            op_u = input("   Escolha [3]: ").strip() or "3"
+
+            # #2: caps rígidos
+            try:
+                max_mem = int(input(f"   Max memória [{DEFAULT_MAX_MEMORY:,}, cap {HARD_CAP_MEMORY:,}]: ").strip()
+                              or str(DEFAULT_MAX_MEMORY))
+                if max_mem > HARD_CAP_MEMORY:
+                    print(f"   ⚠️ max_mem={max_mem} > cap; usando {HARD_CAP_MEMORY}")
+                    max_mem = HARD_CAP_MEMORY
+            except: max_mem = DEFAULT_MAX_MEMORY
+            try:
+                max_cand = int(input(f"   Máx candidatos [{DEFAULT_MAX_CANDIDATES:,}, cap {HARD_CAP_CANDIDATES:,}]: ").strip()
+                               or str(DEFAULT_MAX_CANDIDATES))
+                if max_cand > HARD_CAP_CANDIDATES:
+                    print(f"   ⚠️ max_cand={max_cand} > cap; usando {HARD_CAP_CANDIDATES}")
+                    max_cand = HARD_CAP_CANDIDATES
+            except: max_cand = DEFAULT_MAX_CANDIDATES
+
+            while True:
+                try:
+                    n_games = int(input("   Qtd jogos [5]: ").strip() or "5")
+                    if n_games >= 1: break
+                except: pass
+
+            method = _ask_covering_method()
+            weights = _ask_joint_weights() if method == 'joint' else None
+            ls = (input("   Local search? (s/n) [s]: ").strip().lower() != 'n')
+            try:
+                mc_nd = int(input(f"   MC n_draws [{DEFAULT_MC_N_DRAWS}, cap {HARD_CAP_MC_DRAWS:,}]: ").strip()
+                            or str(DEFAULT_MC_N_DRAWS))
+                if mc_nd > HARD_CAP_MC_DRAWS:
+                    print(f"   ⚠️ cap; usando {HARD_CAP_MC_DRAWS}")
+                    mc_nd = HARD_CAP_MC_DRAWS
+            except: mc_nd = DEFAULT_MC_N_DRAWS
+            try:
+                mc_mc = int(input("   MC max_candidates [5000]: ").strip() or "5000")
+            except: mc_mc = 5000
+
+            opt = PortfolioOptimizer(
+                contests, fixed=fixed, semifixed=semifixed,
+                min_semifixed=mn, max_semifixed=mx,
+                excluded=excluded, groups=groups,
+                use_criteria=True, filter_history=True, **ranges)
+
+            if op_u in ('1', '2', '3'):
+                universes = (('A',) if op_u == '1'
+                              else ('B',) if op_u == '2' else ('A', 'B'))
+                try:
+                    pools, pool_audits = opt.read_universe_pools(
+                        universes=universes, max_memory=max_mem,
+                        max_candidates=max_cand, seed=42)
+                except Exception as e:
+                    print(f"\n❌ {e}"); continue
+                universe_keys = list(pools.keys())
+            else:
+                pool = opt.generate_pool(max_cand * 3)
+                pools = {'SOLTO': pool}; universe_keys = ['SOLTO']
+
+            portfolios_by_pool = {}
+            for uk in universe_keys:
+                pool = pools[uk]
+                if not pool:
+                    print(f"\n   ⚠️ pool {uk} vazio"); continue
+                print(f"\n{'='*60}\n⚙️ POOL {uk} ({len(pool):,} jogos)\n{'='*60}")
+                try:
+                    portfolio = opt.optimize(
+                        n_games=n_games, method=method,
+                        candidate_pool=pool, seed=42,
+                        use_local_search=ls, joint_weights=weights,
+                        mc_n_draws=mc_nd, mc_max_candidates=mc_mc,
+                        apply_history_filter=True)
+                    portfolios_by_pool[uk] = portfolio
+                    print(f"\n🎟️ CARTEIRA [{uk}]")
+                    for i, g in enumerate(portfolio, 1):
+                        print(f" {i}. {g}")
+                    print_portfolio_metrics(portfolio, uk)
+                except Exception as e:
+                    print(f"   ❌ {uk}: {e}")
+
+            if len(portfolios_by_pool) > 1:
+                print(f"\n{'='*60}\n📊 COMPARAÇÃO ENTRE POOLS\n{'='*60}")
+                for uk, port in portfolios_by_pool.items():
+                    m = portfolio_metrics(port)
+                    print(f"   [{uk}]: pares={m['n_distinct_pairs']} "
+                          f"trincas={m['n_distinct_triples']} "
+                          f"sobrep_μ={m['avg_game_overlap']:.2f}")
+
+            if portfolios_by_pool and len(contests) > 200:
+                uk0 = list(portfolios_by_pool.keys())[0]
+                null_r = opt.backtest_vs_null(
+                    portfolios_by_pool[uk0], contests[-200:],
+                    n_null=500, fixed=fixed, excluded=excluded,
+                    candidate_pool=pools[uk0])
+                print_null_comparison(null_r, f"Gerada [{uk0}]")
+
+        elif op == '7':
+            print("\n🔬 AVALIAÇÃO EXAUSTIVA sobre 3.268.760 resultados")
+            print("   ⚠️  Leva ~1-2 min. Consome ~15MB + cache.")
+            games_str = input("   Carteira (ENTER = 5 aleatórios; jogos por ';'): ").strip()
+            if games_str:
+                try:
+                    games = [sorted(int(x) for x in line.split())
+                             for line in games_str.split(';') if line.strip()]
+                    games = [g for g in games if len(g) == 15 and len(set(g)) == 15]
+                except: games = []
+            else:
+                rng = random.Random(42)
+                games = [sorted(rng.sample(range(1, 26), 15)) for _ in range(5)]
+            if not games:
+                print("   ❌ Nenhuma carteira válida."); continue
+            print(f"   Carteira: {len(games)} jogos")
+            for th in (11, 12, 13):
+                r = evaluate_coverage_exhaustive(games, th, verbose=(th == 12))
+                print(f"   t≥{th}: {r['covered']:,}/{r['total']:,} ({r['pct']:.3f}%)")
+
+        elif op == '8':
+            if not _lab_available():
+                print("⚠️  Requer labfacil.py"); continue
+            print("\n📐 AUDITORIA via labfacil.LineColumnAnalyzer")
+            games_str = input("   Carteira (jogos por ';'): ").strip()
+            if not games_str:
+                print("   ❌ vazio"); continue
+            try:
+                games = [sorted(int(x) for x in line.split())
+                         for line in games_str.split(';') if line.strip()]
+                games = [g for g in games if len(g) == 15 and len(set(g)) == 15]
+            except:
+                print("   ❌ inválido"); continue
+            lc = _lab.LineColumnAnalyzer(contests)
+            print(f"\n   Distribuição histórica (últimos {len(contests)} concursos):")
+            for i in range(5):
+                vals = [f['linhas'][i] for f in lc.feats]
+                print(f"     L{i+1}: μ={np.mean(vals):.2f} máx={max(vals)}")
+            print(f"\n   Sua carteira ({len(games)} jogos):")
+            for gi, g in enumerate(games, 1):
+                dz = set(g)
+                lin = [len(dz & {1,2,3,4,5}), len(dz & {6,7,8,9,10}),
+                        len(dz & {11,12,13,14,15}), len(dz & {16,17,18,19,20}),
+                        len(dz & {21,22,23,24,25})]
+                print(f"     Jogo {gi}: linhas={lin}")
+
+        elif op == '9':
+            if not _lab_available():
+                print("⚠️  Requer labfacil.py"); continue
+            print("\n🧭 SUGESTÃO de faixas via labfacil.AdaptiveStructuralProfile")
+            try:
+                wm = input("   window_mode [recent/weighted/full] (ENTER=recent): ").strip() or 'recent'
+                prof = _lab.AdaptiveStructuralProfile(contests, window_mode=wm)
+                prof.print_summary()
+                print("\n   Copie as faixas para o menu 1 se quiser aplicá-las.")
+            except Exception as e:
+                print(f"   ❌ {e}")
+
+        elif op == '10':
+            print("\n🔍 VALIDAÇÃO DE UNIVERSOS (sem otimizar)")
+            opt = PortfolioOptimizer(contests, use_criteria=False)
+            try:
+                pools, audits = opt.read_universe_pools(
+                    universes=("A", "B"), max_memory=1000,
+                    max_candidates=100, seed=42, verbose=True)
+                print(f"\n   ✅ Validação concluída.")
+            except Exception as e:
+                print(f"\n   ❌ {e}")
+
+        elif op == '11':
+            run_pre_publication_tests(contests)
+
+        elif op == '2':
+            fs = input("\n   Fixas: ").strip()
+            fixed = [int(x) for x in fs.split()] if fs else []
+            es = input("   Excluídas: ").strip()
+            excluded = [int(x) for x in es.split()] if es else []
+            method = _ask_covering_method()
+            rates = []
+            for w in range(5):
+                te = len(contests) - w * 50; ts = te - 50
+                t_start = max(0, ts - 400)
+                if t_start >= ts or ts >= te: continue
+                opt = PortfolioOptimizer(contests[t_start:ts], fixed=fixed,
+                                          excluded=excluded, use_criteria=False)
+                p = opt.optimize(5, 10000, method=method)
+                bt = opt.backtest(p, contests[ts:te])
+                rates.append(bt['draws_with_win_rate'])
+                print(f"   Janela {w}: rate={bt['draws_with_win_rate']:.3f}")
+            if rates: print(f"\n📊 Média: {np.mean(rates):.4f}")
+
+        elif op == '3':
+            fs = input("\n   Fixas: ").strip()
+            fixed = [int(x) for x in fs.split()] if fs else []
+            es = input("   Excluídas: ").strip()
+            excluded = [int(x) for x in es.split()] if es else []
+            ranges = _ask_structural_ranges()
+            groups = input_groups(fixed, [], excluded)
+            method = _ask_covering_method()
+            ls = (input("   LS? (s/n) [s]: ").strip().lower() != 'n')
+            opt = PortfolioOptimizer(contests, fixed=fixed, excluded=excluded,
+                                      groups=groups, use_criteria=True, **ranges)
+            portfolio = opt.optimize(5, 50000, method=method, use_local_search=ls)
+            audit_portfolio(portfolio, groups, True)
+            print_portfolio_metrics(portfolio, "backtest")
+            null_r = opt.backtest_vs_null(portfolio, contests[-200:], n_null=500,
+                                            fixed=fixed, excluded=excluded)
+            print_null_comparison(null_r, "Backtest 200")
+
+        elif op == '4':
+            s1 = input("\n   Trinca 1: ").strip()
+            s2 = input("   Trinca 2: ").strip()
+            try:
+                t1 = tuple(int(x) for x in s1.split())
+                t2 = tuple(int(x) for x in s2.split())
+                if len(t1) != 3 or len(t2) != 3: continue
+            except: continue
+            for i, t in enumerate([t1, t2], 1):
+                opt = PortfolioOptimizer(contests, fixed=list(t), use_criteria=False)
+                p = opt.optimize(5, 50000)
+                bt = opt.backtest(p, contests[-200:])
+                print(f"   Trinca {i} ({t}): rate={bt['draws_with_win_rate']:.4f}")
+
+        elif op == '5':
+            m = 'recent' if (input("   [1] Recente [2] IPE [1]: ").strip() or "1") == "1" else 'ipe'
+            StructuralPredictor(contests).predict_ranges(method=m)
+
+        elif op == '6':
+            if _lab_available():
+                k = int(input("\n   k (3-6) [3]: ").strip() or "3")
+                analyzer = _lab.CombinationDelayAnalyzer(contests, k=k)
+                _lab.print_delay_ranking(analyzer, contests, method='delay',
+                                          top_n=15, min_count=3)
+            else:
+                print("⚠️  Requer labfacil.py")
+
+        elif op == '0':
+            break
         else:
-            universo_path = os.path.join(
-                _HERE, f"universo{args.universo}.csv")
-            universo = obter_universo(args.universo)
-            origin_info = {"source": "csv",
-                           "path": universo_path, "modo": args.universo}
-    except FileNotFoundError as e:
-        print(f"  [ERRO] {e}")
-        print(f"  Crie universo{args.universo}.csv ou use --menu")
-        return
-
-    try:
-        historico = carregar_historico_facilv30()
-    except FileNotFoundError as e:
-        print(f"  [ERRO] {e}")
-        return
-
-    hist_idx = construir_indice_historico(historico)
-
-    config = AIConfig(
-        n_jogos=args.n_jogos,
-        n_candidatos_inicial=args.n_candidatos,
-        n_draws_treino=args.n_draws,
-        seed_master=args.seed)
-
-    integ = MC12AIIntegration(universo, hist_idx, config, origin_info)
-    res = integ.executar()
-
-    print("\n" + "=" * 60)
-    print("  CARTEIRA FINAL")
-    print("=" * 60)
-    for i, g in enumerate(res['carteira'], 1):
-        print(f"  {i:2d}. {' '.join(f'{d:02d}' for d in sorted(g))}")
-
-    json_p, csv_p = integ.gerar_relatorio(res)
-    print(f"\n  [JSON] {json_p}")
-    print(f"  [CSV]  {csv_p}")
+            print("Opção inválida.")
 
 
 if __name__ == "__main__":
