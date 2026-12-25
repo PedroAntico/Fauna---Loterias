@@ -1,857 +1,467 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-
 """
-MEGA‑SENA LAB v2.2
-CORREÇÕES E MELHORIAS:
-✅ Fixas preservadas no Simulated Annealing e DPP
-✅ Validação final: todos os jogos contêm as fixas
-✅ Limites de filtros corrigidos (soma até 345, amplitude até 59)
-✅ Score ponderado na busca OOS para evitar falsos campeões
-✅ Tipos nativos (int) em todos os jogos gerados
-✅ Suporte a dezenas semifixas e excluídas na geração de carteira otimizada (opção 1)
-✅ Mantém todas as funcionalidades do v2.1
-"""
+MEGA-SENA LAB v2.3
+Correções: restrições rígidas, seleção gulosa de diversidade (não é DPP),
+Annealing validado, entropia correta, backtest OOS, walk-forward,
+Monte Carlo em teste intocado e ausência de fallback sintético automático.
 
+A Mega-Sena é aleatória. Estatísticas históricas não garantem vantagem futura.
+"""
+import csv, math, random, hashlib, warnings
+from pathlib import Path
+from itertools import combinations
+from collections import Counter, defaultdict
 import numpy as np
 from scipy.stats import hypergeom, binomtest
-from collections import Counter, defaultdict
-from itertools import combinations
-import os, random, time, warnings, json
-from math import comb
-from tqdm import tqdm
 
-warnings.filterwarnings('ignore')
+warnings.filterwarnings("ignore")
+VERSION="2.3"
+N=60
+K=6
+PRIMES={2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59}
+FIB={1,2,3,5,8,13,21,34,55}
+QUADS={"q1":set(range(1,16)),"q2":set(range(16,31)),
+       "q3":set(range(31,46)),"q4":set(range(46,61))}
+FILTER_LIMITS={"pares":(0,6),"primos":(0,6),"fibonacci":(0,6),
+ "soma":(21,345),"amplitude":(5,59),"consecutivos":(0,5),
+ "q1":(0,6),"q2":(0,6),"q3":(0,6),"q4":(0,6)}
+FILTERS=list(FILTER_LIMITS)
+PRIZE_FALLBACK={4:900.0,5:40000.0,6:3500000.0}
+COST=5.0
+SEED=20261225
 
-# ============================================================
-# CONSTANTES – MEGA‑SENA
-# ============================================================
-TOTAL_DEZENAS = 60
-DEZENAS_SORTEADAS = 6
-PRIMES = {2,3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59}
-FIBONACCI = {1,2,3,5,8,13,21,34,55}
+def parse_numbers(s):
+    if not s.strip(): return []
+    vals=[int(x) for x in s.replace(";",",").replace(" ",",").split(",") if x.strip()]
+    if len(vals)!=len(set(vals)): raise ValueError("Dezenas repetidas.")
+    if any(x<1 or x>60 for x in vals): raise ValueError("Dezenas devem estar entre 1 e 60.")
+    return sorted(vals)
 
-Q1 = list(range(1, 16))
-Q2 = list(range(16, 31))
-Q3 = list(range(31, 46))
-Q4 = list(range(46, 61))
+def normalize_constraints(fixed=None,semi=None,excluded=None,min_semi=0,max_semi=None):
+    f,s,e=set(fixed or []),set(semi or []),set(excluded or [])
+    if f&e: raise ValueError(f"Dezenas fixas também excluídas: {sorted(f&e)}")
+    if f&s or s&e: raise ValueError("Uma dezena não pode ser fixa, semifixa ou excluída simultaneamente.")
+    if len(f)>6: raise ValueError("Máximo de seis fixas.")
+    if max_semi is None: max_semi=len(s)
+    if min_semi<0 or max_semi<min_semi or max_semi>len(s):
+        raise ValueError("Limites de semifixas inválidos.")
+    if len(f)+min_semi>6: raise ValueError("Fixas + mínimo de semifixas ultrapassam seis.")
+    max_semi=min(max_semi,6-len(f))
+    if 60-len(f)-len(s)-len(e)<6-len(f)-min_semi:
+        raise ValueError("Dezenas disponíveis insuficientes.")
+    return sorted(f),sorted(s),sorted(e),min_semi,max_semi
 
-PREMIO_FALLBACK = {4: 900.0, 5: 40000.0, 6: 3500000.0}
-CUSTO_APOSTA = 5.0
+def feature(g,name):
+    d=sorted(g)
+    if name=="pares": return sum(x%2==0 for x in d)
+    if name=="primos": return sum(x in PRIMES for x in d)
+    if name=="fibonacci": return sum(x in FIB for x in d)
+    if name=="soma": return sum(d)
+    if name=="amplitude": return d[-1]-d[0]
+    if name=="consecutivos": return sum(d[i+1]-d[i]==1 for i in range(5))
+    if name in QUADS: return sum(x in QUADS[name] for x in d)
+    raise KeyError(name)
 
-TRAIN_SIZE = 1000
-TEST_SIZE = 100
-STEP = 50
+def valid_game(g,fixed=None,semi=None,excluded=None,min_semi=0,max_semi=None,ranges=None):
+    try: d=[int(x) for x in g]
+    except (ValueError,TypeError): return False
+    if len(d)!=6 or len(set(d))!=6 or any(x<1 or x>60 for x in d): return False
+    s=set(d); f=set(fixed or []); sm=set(semi or []); ex=set(excluded or [])
+    if not f<=s or s&ex: return False
+    if max_semi is None: max_semi=len(sm)
+    if not min_semi<=len(s&sm)<=max_semi: return False
+    if ranges:
+        for name,(lo,hi) in ranges.items():
+            v=feature(d,name)
+            if not lo<=v<=hi: return False
+    return True
 
-# Limites reais dos filtros (evita truncar soma em 60)
-FILTER_LIMITS = {
-    'pares': (0, 6), 'primos': (0, 6), 'fibonacci': (0, 6),
-    'soma': (21, 345), 'amplitude': (5, 59), 'consecutivos': (0, 5),
-    'q1': (0, 6), 'q2': (0, 6), 'q3': (0, 6), 'q4': (0, 6),
-}
+def validate_portfolio(portfolio,**kwargs):
+    seen=set()
+    for g in portfolio:
+        key=tuple(sorted(g))
+        if key in seen: return False,f"Jogo duplicado: {key}"
+        if not valid_game(key,**kwargs): return False,f"Jogo inválido: {key}"
+        seen.add(key)
+    return True,"OK"
 
-# ============================================================
-# CARREGAMENTO DE DADOS
-# ============================================================
-def load_megasena(csv_file='resultados_megasena.csv'):
-    if not os.path.exists(csv_file):
-        print(f"⚠️ Arquivo {csv_file} não encontrado. Gerando dados sintéticos...")
-        return generate_synthetic_contests(2000)
-    contests = []
-    with open(csv_file, 'r', encoding='utf-8') as f:
-        for line in f.readlines()[1:]:
-            parts = line.strip().split(';')
-            if len(parts) < 8: continue
+def load_results(filename="resultados_megasena.csv"):
+    p=Path(filename)
+    if not p.exists():
+        print(f"ERRO: {filename} não encontrado. Nenhum histórico sintético será criado.")
+        return []
+    rows=[]
+    with p.open(encoding="utf-8-sig",newline="") as f:
+        for r in list(csv.reader(f,delimiter=";"))[1:]:
+            if len(r)<8: continue
             try:
-                dezenas = [int(x) for x in parts[2:8]]
-                if len(dezenas) != 6 or len(set(dezenas)) != 6: continue
-                if any(x < 1 or x > 60 for x in dezenas): continue
-                contests.append({'concurso': int(parts[0]), 'data': parts[1], 'dezenas': sorted(dezenas)})
-            except: continue
-    contests.sort(key=lambda x: x['concurso'])
-    print(f"✅ {len(contests)} concursos da Mega‑Sena carregados")
-    return contests
+                no=int(r[0]); ds=sorted(int(x) for x in r[2:8])
+                if len(set(ds))!=6 or min(ds)<1 or max(ds)>60: continue
+                rows.append({"concurso":no,"data":r[1],"dezenas":ds})
+            except (ValueError,TypeError): continue
+    by_no={x["concurso"]:x for x in rows}
+    rows=[by_no[k] for k in sorted(by_no)]
+    if rows:
+        print(f"Carregados {len(rows)} concursos; último={rows[-1]['concurso']}; SHA256={hashlib.sha256(p.read_bytes()).hexdigest()[:16]}")
+    return rows
 
-def load_premios(csv_file='premios_megasena.csv'):
-    if not os.path.exists(csv_file):
-        return {}
-    premios = {}
-    with open(csv_file, 'r', encoding='utf-8') as f:
-        for line in f.readlines()[1:]:
-            parts = line.strip().split(';')
-            if len(parts) < 4: continue
-            try:
-                concurso = int(parts[0])
-                quadra = float(parts[1])
-                quina = float(parts[2])
-                sena = float(parts[3])
-                premios[concurso] = {4: quadra, 5: quina, 6: sena}
-            except: continue
-    print(f"✅ Premiação carregada para {len(premios)} concursos")
-    return premios
+def load_prizes(filename="premios_megasena.csv"):
+    p=Path(filename); out={}
+    if not p.exists():
+        print("Aviso: sem CSV de premiações; usando valores aproximados.")
+        return out
+    with p.open(encoding="utf-8-sig",newline="") as f:
+        for r in list(csv.reader(f,delimiter=";"))[1:]:
+            if len(r)<4: continue
+            try: out[int(r[0])]={4:float(r[1].replace(",",".")),5:float(r[2].replace(",",".")),6:float(r[3].replace(",","."))}
+            except (ValueError,TypeError): pass
+    print(f"Premiações carregadas: {len(out)} concursos")
+    return out
 
-def generate_synthetic_contests(n):
-    return [{'concurso': i+1, 'data': '', 'dezenas': sorted(np.random.choice(range(1,61), 6, replace=False))} for i in range(n)]
+def mask(g):
+    m=0
+    for x in g: m|=1<<int(x)
+    return m
 
-# ============================================================
-# FUNÇÕES AUXILIARES
-# ============================================================
-def extract_filter(dezenas, filter_name):
-    d = sorted(dezenas)
-    if filter_name == 'pares': return sum(1 for x in d if x % 2 == 0)
-    if filter_name == 'primos': return sum(1 for x in d if x in PRIMES)
-    if filter_name == 'fibonacci': return sum(1 for x in d if x in FIBONACCI)
-    if filter_name == 'soma': return sum(d)
-    if filter_name == 'amplitude': return max(d) - min(d)
-    if filter_name == 'consecutivos': return sum(1 for i in range(len(d)-1) if d[i+1]-d[i] == 1)
-    if filter_name == 'q1': return sum(1 for x in d if x in Q1)
-    if filter_name == 'q2': return sum(1 for x in d if x in Q2)
-    if filter_name == 'q3': return sum(1 for x in d if x in Q3)
-    if filter_name == 'q4': return sum(1 for x in d if x in Q4)
-    return 0
+def hits(m1,m2): return (m1&m2).bit_count()
+def pairs(g): return set(combinations(sorted(g),2))
 
-ALL_FILTERS = ['pares', 'primos', 'fibonacci', 'soma', 'amplitude', 'consecutivos', 'q1', 'q2', 'q3', 'q4']
+class Generator:
+    def __init__(self,seed=None): self.rng=random.Random(seed)
+    def one(self,fixed=None,semi=None,min_semi=0,max_semi=None,excluded=None,ranges=None,attempts=500):
+        f,s,e,mi,ma=normalize_constraints(fixed,semi,excluded,min_semi,max_semi)
+        fs,ss,es=set(f),set(s),set(e)
+        rest=sorted(set(range(1,61))-fs-ss-es)
+        for _ in range(attempts):
+            ns=self.rng.randint(mi,ma)
+            nr=6-len(fs)-ns
+            chosen=(self.rng.sample(sorted(ss),ns) if ns else [])
+            chosen+=self.rng.sample(rest,nr) if nr else []
+            g=sorted(fs|set(chosen))
+            if valid_game(g,f,s,e,mi,ma,ranges): return g
+        return None
+    def pool(self,n,**kw):
+        out=[]; seen=set()
+        for _ in range(n):
+            g=self.one(**kw)
+            if g is not None and tuple(g) not in seen:
+                seen.add(tuple(g)); out.append(g)
+        return out
 
-# ============================================================
-# BITMASK
-# ============================================================
-class BitmaskCache:
-    def __init__(self):
-        self._cache = {}
-    def get_mask(self, game):
-        key = tuple(game)
-        if key not in self._cache:
-            mask = 0
-            for d in key:
-                mask |= (1 << d)
-            self._cache[key] = mask
-        return self._cache[key]
+def select_diverse(pool,n,penalty=.15):
+    """Heurística gulosa de cobertura/diversidade; substitui o DPP incorreto."""
+    rem=list(pool); chosen=[]; covered=set()
+    while rem and len(chosen)<n:
+        best_i=None; best_score=-1e99
+        for i,g in enumerate(rem):
+            new=len(pairs(g)-covered)
+            overlap=max((len(set(g)&set(x)) for x in chosen),default=0)
+            score=new-penalty*overlap
+            if score>best_score: best_i,best_score=i,score
+        g=rem.pop(best_i); chosen.append(g); covered|=pairs(g)
+    return chosen
 
-BITMASK_CACHE = BitmaskCache()
-mask_intersection = lambda m1, m2: (m1 & m2).bit_count()
-
-# ============================================================
-# GERADOR DE JOGOS (CORRIGIDO COM SEMIFIXAS E EXCLUÍDAS)
-# ============================================================
-class LooseGenerator:
-    def generate_random(self):
-        return [int(x) for x in np.random.choice(range(1, 61), 6, replace=False)]
-
-    def generate_with_constraints(self, fixed=None, semifixed=None,
-                                  min_semifixed=0, max_semifixed=None,
-                                  excluded=None):
-        """Gera um jogo respeitando fixas, semifixas (com quantidade) e excluídas."""
-        fixed = fixed or []
-        semifixed = semifixed or []
-        excluded = excluded or []
-
-        excl_set = set(excluded)
-        fixed_set = set(fixed) - excl_set
-        semifixed_set = set(semifixed) - fixed_set - excl_set
-
-        if max_semifixed is None:
-            max_semifixed = len(semifixed_set)
-        else:
-            max_semifixed = min(max_semifixed, len(semifixed_set))
-
-        min_semifixed = max(min_semifixed, 0)
-        if min_semifixed > max_semifixed:
-            return None
-
-        n_semifixed = random.randint(min_semifixed, max_semifixed)
-        n_restantes = 6 - len(fixed_set) - n_semifixed
-
-        if n_restantes < 0:
-            return None
-
-        restantes = set(range(1, 61)) - fixed_set - semifixed_set - excl_set
-        if len(restantes) < n_restantes:
-            return None
-
-        chosen_semi = set(random.sample(list(semifixed_set), n_semifixed)) if n_semifixed > 0 and semifixed_set else set()
-        chosen_rest = set(random.sample(list(restantes), n_restantes)) if n_restantes > 0 else set()
-
-        jogo = sorted(fixed_set | chosen_semi | chosen_rest)
-        return [int(x) for x in jogo]
-
-    def generate_filtered(self, fixed=None, semifixed=None,
-                          min_semifixed=0, max_semifixed=None,
-                          excluded=None, ranges=None):
-        """Gera com restrições e filtros estruturais."""
-        for _ in range(500):
-            g = self.generate_with_constraints(fixed, semifixed,
-                                               min_semifixed, max_semifixed,
-                                               excluded)
-            if g is None:
-                continue
-            if ranges is None:
-                return g
-            ok = True
-            for filtro, (low, high) in ranges.items():
-                val = extract_filter(g, filtro)
-                if val < low or val > high:
-                    ok = False
-                    break
-            if ok:
-                return g
-        # Fallback: tenta sem filtros
-        g = self.generate_with_constraints(fixed, semifixed,
-                                           min_semifixed, max_semifixed,
-                                           excluded)
-        return g if g is not None else self.generate_random()
-
-# ============================================================
-# DISTÂNCIA DE MAHALANOBIS
-# ============================================================
-class MahalanobisDistance:
-    def __init__(self, train_data):
-        self.train_data = train_data
-        self._compute_covariance()
-    def _compute_covariance(self):
-        n = len(self.train_data)
-        if n < 2:
-            self.mean = np.zeros(TOTAL_DEZENAS)
-            self.inv_cov = np.eye(TOTAL_DEZENAS)
-            return
-        X = np.zeros((n, TOTAL_DEZENAS))
-        for i, c in enumerate(self.train_data):
-            for d in c['dezenas']:
-                X[i, d-1] = 1
-        self.mean = np.mean(X, axis=0)
-        cov = np.cov(X, rowvar=False)
-        cov += np.eye(TOTAL_DEZENAS) * 1e-6
-        self.inv_cov = np.linalg.inv(cov)
-    def distance(self, game):
-        x = np.zeros(TOTAL_DEZENAS)
-        for d in game:
-            x[d-1] = 1
-        diff = x - self.mean
-        return np.sqrt(np.dot(np.dot(diff.T, self.inv_cov), diff))
-
-# ============================================================
-# DPP
-# ============================================================
-def dpp_sample(pool, kernel_func, n_select=5):
-    n = len(pool)
-    if n <= n_select:
-        return pool[:n_select]
-    K = np.zeros((n, n))
-    for i in range(n):
-        for j in range(i, n):
-            sim = kernel_func(pool[i], pool[j])
-            K[i, j] = sim
-            K[j, i] = sim
-    eigenvalues, eigenvectors = np.linalg.eigh(K)
-    eigenvalues = np.maximum(eigenvalues, 0)
-    probs = eigenvalues / (eigenvalues + 1)
-    selected = []
-    indices = list(range(n))
-    for _ in range(n_select):
-        if not indices: break
-        p = probs[indices] / np.sum(probs[indices])
-        chosen = np.random.choice(indices, p=p)
-        selected.append(pool[chosen])
-        indices.remove(chosen)
-    return selected
-
-def kernel_similarity(g1, g2):
-    inter = len(set(g1) & set(g2))
-    return inter / DEZENAS_SORTEADAS
-
-# ============================================================
-# ANTI‑HUMAN SCORE
-# ============================================================
-def anti_human_score(game):
-    score = 0.0
-    dias = sum(1 for x in game if x <= 31)
-    if dias >= 4:
-        score -= 1.0
-    g = sorted(game)
-    run = 1
-    for i in range(len(g)-1):
-        if g[i+1] - g[i] == 1:
-            run += 1
-        else:
-            run = 1
-    if run >= 3:
-        score -= 1.0
-    mult5 = sum(1 for x in g if x % 5 == 0)
-    if mult5 >= 3:
-        score -= 0.5
+def anti_human(g):
+    score=0.0
+    if sum(x<=31 for x in g)>=4: score-=1
+    d=sorted(g); run=longest=1
+    for i in range(5):
+        if d[i+1]-d[i]==1: run+=1; longest=max(longest,run)
+        else: run=1
+    if longest>=3: score-=1
+    if sum(x%5==0 for x in d)>=3: score-=.5
     return score
 
-# ============================================================
-# FITNESS GLOBAL
-# ============================================================
-def fitness_global(portfolio):
-    if len(portfolio) == 0:
-        return -1e9
-    covered_pairs = set()
+def fitness(portfolio):
+    if not portfolio: return -1e12
+    covered=set()
+    for g in portfolio: covered|=pairs(g)
+    pair_cov=len(covered)/math.comb(60,2)
+    ms=[mask(g) for g in portfolio]
+    ov=[hits(ms[i],ms[j]) for i in range(len(ms)) for j in range(i+1,len(ms))]
+    diversity=1-(float(np.mean(ov)) if ov else 0)/6
+    freq=np.zeros(60)
     for g in portfolio:
-        covered_pairs.update(combinations(sorted(g), 2))
-    coverage = len(covered_pairs) / comb(60, 2)
-    masks = [BITMASK_CACHE.get_mask(g) for g in portfolio]
-    intersections = []
-    for i in range(len(masks)):
-        for j in range(i+1, len(masks)):
-            intersections.append(mask_intersection(masks[i], masks[j]))
-    avg_inter = np.mean(intersections) if intersections else 0
-    diversity = 1 - avg_inter / DEZENAS_SORTEADAS
-    anti_human = np.mean([anti_human_score(g) for g in portfolio])
-    freq = np.zeros(TOTAL_DEZENAS)
-    for g in portfolio:
-        for d in g:
-            freq[d-1] += 1
-    freq /= len(portfolio)
-    freq = freq[freq > 0]
-    entropy = -np.sum(freq * np.log2(freq)) / np.log2(60) if len(freq) > 0 else 0
-    return coverage * 0.3 + diversity * 0.3 + anti_human * 0.1 + entropy * 0.3
+        for x in g: freq[x-1]+=1
+    p=freq[freq>0]/freq.sum()
+    entropy=-float(np.sum(p*np.log2(p)))/math.log2(60) if len(p) else 0
+    ah=float(np.mean([anti_human(g) for g in portfolio]))
+    ah=max(0,min(1,1+ah/2.5))
+    return .35*pair_cov+.30*diversity+.25*entropy+.10*ah
 
-# ============================================================
-# OTIMIZADOR DE CARTEIRA (CORRIGIDO COM SEMIFIXAS/EXCLUÍDAS)
-# ============================================================
 class PortfolioOptimizer:
-    def __init__(self, contests, premios=None):
-        self.contests = contests
-        self.generator = LooseGenerator()
-        self.premios = premios if premios else {}
-        self.mahalanobis = None
-        if len(contests) >= 100:
-            self.mahalanobis = MahalanobisDistance(contests)
-        self.fixed = None
-        self.semifixed = None
-        self.min_semifixed = 0
-        self.max_semifixed = None
-        self.excluded = None
-
-    def generate_pool(self, n_candidates, fixed=None, semifixed=None,
-                      min_semifixed=0, max_semifixed=None, excluded=None, ranges=None):
-        pool, seen = [], set()
-        for _ in range(n_candidates):
-            if ranges:
-                g = self.generator.generate_filtered(fixed, semifixed,
-                                                     min_semifixed, max_semifixed,
-                                                     excluded, ranges)
-            else:
-                g = self.generator.generate_with_constraints(fixed, semifixed,
-                                                             min_semifixed, max_semifixed,
-                                                             excluded)
-            if g is None:
-                continue
-            key = tuple(g)
-            if key not in seen:
-                seen.add(key)
-                pool.append(g)
-        return pool
-
-    def select_pair_covering(self, candidates, n_select):
-        if len(candidates) < n_select: return candidates[:n_select]
-        covered, selected = set(), []
-        for _ in range(n_select):
-            best_idx, best_new = -1, -1
-            for i, c in enumerate(candidates):
-                if c in selected: continue
-                pairs = set(combinations(sorted(c), 2))
-                new_pairs = len(pairs - covered)
-                if new_pairs > best_new:
-                    best_new, best_idx = new_pairs, i
-            if best_idx == -1: break
-            selected.append(candidates[best_idx])
-            covered.update(combinations(sorted(candidates[best_idx]), 2))
-        return selected
-
-    def _enforce_constraints(self, portfolio, fixed=None, semifixed=None,
-                             min_semifixed=0, max_semifixed=None, excluded=None):
-        """Garante que todos os jogos contenham as fixas e respeitem semifixas/excluídas."""
-        if not fixed and not excluded and semifixed is None:
-            return portfolio
-        excl_set = set(excluded or [])
-        fixed_set = set(fixed or []) - excl_set
-        result = []
-        for g in portfolio:
-            g_set = set(g)
-            # Remove excluídas que tenham aparecido (não deveria)
-            g_set -= excl_set
-            missing_fixed = fixed_set - g_set
-            if missing_fixed:
-                non_fixed = list(g_set - fixed_set)
-                for m in missing_fixed:
-                    if non_fixed:
-                        g_set.remove(non_fixed.pop())
-                    g_set.add(m)
-            g = sorted(int(x) for x in g_set)
-            result.append(g)
-        return result
-
-    def simulated_annealing(self, initial, fixed=None, semifixed=None,
-                            min_semifixed=0, max_semifixed=None, excluded=None,
-                            steps=500, temp_start=1.0, temp_end=0.01):
-        current = initial[:]
-        current_score = fitness_global(current)
-        best = current[:]
-        best_score = current_score
-        for s in range(steps):
-            t = temp_start * (temp_end / temp_start) ** (s / steps)
-            idx = random.randint(0, len(current)-1)
-            new_game = self.generator.generate_with_constraints(fixed, semifixed,
-                                                               min_semifixed, max_semifixed,
-                                                               excluded)
-            if new_game is None:
-                continue
-            new_port = current[:]
-            new_port[idx] = new_game
-            new_score = fitness_global(new_port)
-            delta = new_score - current_score
-            if delta > 0 or random.random() < np.exp(delta / t):
-                current = new_port
-                current_score = new_score
-                if current_score > best_score:
-                    best = current[:]
-                    best_score = current_score
+    def __init__(self,contests,premios=None,seed=SEED):
+        self.contests=contests; self.premios=premios or {}
+        self.seed=seed; self.rng=random.Random(seed); self.gen=Generator(seed)
+    def anneal(self,initial,fixed=None,semi=None,min_semi=0,max_semi=None,excluded=None,ranges=None,steps=400):
+        kw=dict(fixed=fixed or [],semi=semi or [],excluded=excluded or [],
+                min_semi=min_semi,max_semi=max_semi,ranges=ranges)
+        current=[g[:] for g in initial]
+        ok,msg=validate_portfolio(current,**kw)
+        if not ok: raise ValueError("Carteira inicial inválida: "+msg)
+        score=fitness(current); best=[g[:] for g in current]; bestscore=score
+        for step in range(max(0,steps)):
+            t=.03*(.0005/.03)**(step/max(1,steps))
+            idx=self.rng.randrange(len(current))
+            candidate_game=self.gen.one(fixed,semi,min_semi,max_semi,excluded,ranges,attempts=150)
+            if candidate_game is None or candidate_game in current: continue
+            candidate=[g[:] for g in current]; candidate[idx]=candidate_game
+            ok,_=validate_portfolio(candidate,**kw)
+            if not ok: continue
+            newscore=fitness(candidate); delta=newscore-score
+            if delta>=0 or (t>0 and self.rng.random()<math.exp(max(-700,delta/t))):
+                current,score=candidate,newscore
+                if score>bestscore: best,bestscore=[g[:] for g in current],score
         return best
-
-    def optimize(self, n_games=5, n_candidates=5000, fixed=None, ranges=None,
-                 use_dpp=True, use_annealing=True,
-                 semifixed=None, min_semifixed=0, max_semifixed=None, excluded=None):
-        self.fixed = fixed
-        self.semifixed = semifixed
-        self.min_semifixed = min_semifixed
-        self.max_semifixed = max_semifixed
-        self.excluded = excluded
-
-        pool = self.generate_pool(n_candidates, fixed, semifixed,
-                                  min_semifixed, max_semifixed, excluded, ranges)
-        if len(pool) < n_games:
-            return pool
-
-        if use_dpp and len(pool) >= n_games:
-            portfolio = dpp_sample(pool, kernel_similarity, n_games)
-        else:
-            portfolio = self.select_pair_covering(pool, n_games)
-
+    def optimize(self,n_games=5,n_candidates=5000,fixed=None,ranges=None,
+                 semifixed=None,min_semifixed=0,max_semifixed=None,excluded=None,
+                 use_annealing=True,annealing_steps=400):
+        f,s,e,mi,ma=normalize_constraints(fixed,semifixed,excluded,min_semifixed,max_semifixed)
+        pool=self.gen.pool(n_candidates,fixed=f,semi=s,min_semi=mi,max_semi=ma,excluded=e,ranges=ranges)
+        if len(pool)<n_games:
+            raise RuntimeError(f"Pool válido insuficiente: {len(pool)} para {n_games}. Aumente candidatos ou flexibilize filtros.")
+        port=select_diverse(pool,n_games)
         if use_annealing:
-            portfolio = self.simulated_annealing(portfolio, fixed, semifixed,
-                                                 min_semifixed, max_semifixed, excluded)
+            port=self.anneal(port,f,s,mi,ma,e,ranges,annealing_steps)
+        ok,msg=validate_portfolio(port,fixed=f,semi=s,excluded=e,min_semi=mi,max_semi=ma,ranges=ranges)
+        if not ok: raise AssertionError(msg)
+        return sorted([sorted(g) for g in port])
 
-        # VALIDAÇÃO FINAL
-        portfolio = self._enforce_constraints(portfolio, fixed, semifixed,
-                                              min_semifixed, max_semifixed, excluded)
+def backtest(portfolio,test,premios=None,cost=COST):
+    premios=premios or {}
+    per_bet={4:0,5:0,6:0}; contests_hit={4:0,5:0,6:0}; gross=0.0
+    if not portfolio or not test:
+        return dict(n_bets=0,n_contests=len(test),per_bet=per_bet,contests_hit=contests_hit,gross=0,cost=0,roi=0,lift=1)
+    masks=[mask(g) for g in portfolio]
+    for draw in test:
+        dm=mask(draw["dezenas"]); prize=premios.get(draw["concurso"],PRIZE_FALLBACK)
+        best=0
+        for pm in masks:
+            h=hits(pm,dm); best=max(best,h)
+            if h>=4: per_bet[h]+=1; gross+=float(prize.get(h,0))
+        for tier in (4,5,6):
+            if best>=tier: contests_hit[tier]+=1
+    nb=len(portfolio)*len(test); total_cost=nb*cost
+    p_single=float(sum(hypergeom.pmf(k,60,6,6) for k in range(4,7)))
+    rate=sum(per_bet.values())/nb
+    return dict(n_bets=nb,n_contests=len(test),per_bet=per_bet,contests_hit=contests_hit,
+                gross=gross,cost=total_cost,roi=(gross-total_cost)/total_cost*100,
+                lift=rate/p_single if p_single else 1)
 
-        # Ordenar por Mahalanobis (menor distância = mais típico)
-        if self.mahalanobis is not None:
-            portfolio = sorted(portfolio, key=lambda g: self.mahalanobis.distance(g))
+def print_bt(r,title="BACKTEST"):
+    print(f"\n{title}: apostas={r['n_bets']} concursos={r['n_contests']}")
+    print(f"Por aposta: quadras={r['per_bet'][4]} quinas={r['per_bet'][5]} senas={r['per_bet'][6]}")
+    print(f"Concursos com 4+/5+/6: {r['contests_hit'][4]}/{r['contests_hit'][5]}/{r['contests_hit'][6]}")
+    print(f"Lift por aposta 4+={r['lift']:.3f}x | prêmio=R${r['gross']:,.2f} | custo=R${r['cost']:,.2f} | ROI={r['roi']:+.2f}%")
 
-        return portfolio[:n_games]
-
-    def backtest(self, portfolio, test_draws):
-        n_success = total_premio = 0
-        total_custo = len(portfolio) * len(test_draws) * CUSTO_APOSTA
-        portfolio_masks = np.array([BITMASK_CACHE.get_mask(g) for g in portfolio], dtype=np.uint64)
-        hit_counts = {k:0 for k in range(4,7)}
-        for draw in test_draws:
-            dm = BITMASK_CACHE.get_mask(draw['dezenas'])
-            premio_concurso = self.premios.get(draw['concurso'], PREMIO_FALLBACK)
-            for pm in portfolio_masks:
-                hits = mask_intersection(pm, dm)
-                if hits >= 4:
-                    n_success += 1
-                    total_premio += premio_concurso.get(hits, 0)
-                    hit_counts[hits] += 1
-        prob = n_success/(len(portfolio)*len(test_draws)) if test_draws else 0
-        p_single = sum(hypergeom.pmf(k, 60, 6, 6) for k in range(4,7))
-        theo_prob = 1 - (1-p_single)**len(portfolio)
-        lift = prob/theo_prob if theo_prob>0 else 1.0
-        roi = (total_premio-total_custo)/total_custo*100 if total_custo>0 else 0
-        weighted_score = roi * np.sqrt(hit_counts.get(4,0) + hit_counts.get(5,0)*5 + hit_counts.get(6,0)*50)
-        return {'lift': lift, 'roi': roi, 'hit_distribution': hit_counts, 'weighted_score': weighted_score}
-
-# ============================================================
-# RANKING DE PODER PREDITIVO (inalterado)
-# ============================================================
 class PredictiveRanking:
-    def __init__(self, contests):
-        self.contests = contests
-    def rank_predictive_power(self, block_sizes=None):
-        if block_sizes is None: block_sizes = [50, 100, 200, 500]
-        all_results = {}
-        for block_size in block_sizes:
-            print(f"\n📊 BLOCOS DE {block_size} CONCURSOS")
-            print(f"{'Filtro':<15} {'Estratégia':<12} {'Precisão':<10} {'Acertos':<10} {'p-value':<10}")
-            print("-" * 60)
-            for filtro in ALL_FILTERS:
-                series = np.array([extract_filter(c['dezenas'], filtro) for c in self.contests], dtype=float)
-                n_blocos = len(series)//block_size
-                if n_blocos < 3: continue
-                blocos = [series[i*block_size:(i+1)*block_size] for i in range(n_blocos)]
-                for strategy in ['reversao', 'tendencia']:
-                    acertos = total = 0
-                    for i in range(1, len(blocos)):
-                        mean_prev = np.mean(blocos[i-1])
-                        mean_curr = np.mean(blocos[i])
-                        hist_mean = np.mean(series[:i*block_size])
-                        total += 1
-                        if strategy == 'reversao':
-                            if (mean_prev > hist_mean and mean_curr < mean_prev) or (mean_prev <= hist_mean and mean_curr > mean_prev):
-                                acertos += 1
-                        else:
-                            if (mean_prev > hist_mean and mean_curr > mean_prev) or (mean_prev < hist_mean and mean_curr < mean_prev):
-                                acertos += 1
-                    acc = acertos/total*100 if total>0 else 0
-                    pv = binomtest(acertos, total, 0.5, alternative='greater').pvalue if total>0 else 1.0
-                    all_results[(filtro, strategy, block_size)] = {'accuracy':acc, 'acertos':acertos, 'total':total, 'p_value':pv}
-                    sig = "🔍" if pv<0.05 else ("📊" if pv<0.15 else "  ")
-                    print(f"{filtro:<15} {strategy:<12} {acc:<10.1f}% {acertos}/{total:<10} {pv:<10.4f} {sig}")
-        return all_results
+    def __init__(self,contests): self.contests=contests
+    def run(self,block_sizes=(50,100,200,500)):
+        out={}
+        for size in block_sizes:
+            print(f"\nBLOCOS DE {size}")
+            for filt in FILTERS:
+                series=np.array([feature(c["dezenas"],filt) for c in self.contests],float)
+                nb=len(series)//size
+                if nb<3: continue
+                blocks=[series[i*size:(i+1)*size] for i in range(nb)]
+                for strategy in ("reversao","tendencia"):
+                    ok=total=0
+                    for i in range(1,len(blocks)):
+                        prev=float(np.mean(blocks[i-1])); curr=float(np.mean(blocks[i]))
+                        hist=float(np.mean(series[:i*size])); total+=1
+                        hit=((prev>hist and curr<prev) or (prev<=hist and curr>prev)) if strategy=="reversao" else ((prev>hist and curr>prev) or (prev<hist and curr<prev))
+                        ok+=int(hit)
+                    pv=binomtest(ok,total,.5,alternative="greater").pvalue if total else 1
+                    out[(filt,strategy,size)]={"accuracy":ok/max(1,total),"success":ok,"total":total,"p":pv}
+                    print(f"{filt:14} {strategy:10} {100*ok/max(1,total):5.1f}% {ok}/{total} p={pv:.4f}")
+        return out
 
-# ============================================================
-# CONTROLE MONTE CARLO, TESTE CONCURSO, STRUCTURAL PREDICTOR, ETC.
-# ============================================================
-def monte_carlo_control(contests, n_simulations=100, block_sizes=None):
-    if block_sizes is None: block_sizes = [50, 100, 200]
-    n_concursos = len(contests)
-    print(f"\n🎲 CONTROLE MONTE CARLO ({n_simulations} simulações)")
-    ranker_real = PredictiveRanking(contests)
-    real_results = ranker_real.rank_predictive_power(block_sizes)
-    real_summary = {}
-    for (filtro, strategy, block_size), res in real_results.items():
-        real_summary[(filtro, strategy, block_size)] = res['accuracy']
-    sim_accuracies = defaultdict(list)
-    for sim in tqdm(range(n_simulations), desc="Simulações"):
-        sim_contests = [{'dezenas': sorted(np.random.choice(range(1,61), 6, replace=False))} for _ in range(n_concursos)]
-        ranker_sim = PredictiveRanking(sim_contests)
-        sim_results = ranker_sim.rank_predictive_power(block_sizes)
-        for key, res in sim_results.items():
-            sim_accuracies[key].append(res['accuracy'])
-    print(f"\n📊 COMPARAÇÃO REAL vs MONTE CARLO:")
-    for key, real_acc in sorted(real_summary.items(), key=lambda x: x[1], reverse=True):
-        sim_accs = sim_accuracies.get(key, [])
-        if not sim_accs: continue
-        mean_sim = np.mean(sim_accs)
-        diff = real_acc - mean_sim
-        p_emp = np.mean(np.array(sim_accs) >= real_acc)
-        sig = "🔍" if p_emp<0.05 else ""
-        print(f"   {key[0]:<12} {key[1]:<10} bloco={key[2]:<5} real={real_acc:.1f}% mc={mean_sim:.1f}% diff={diff:+.1f}% p={p_emp:.4f} {sig}")
-    return real_summary, sim_accuracies
+def monte_carlo_patterns(contests,n_sim=100,seed=SEED,block_sizes=(50,100,200)):
+    real=PredictiveRanking(contests).run(block_sizes)
+    rng=np.random.default_rng(seed); sims=defaultdict(list)
+    for _ in range(n_sim):
+        fake=[{"dezenas":sorted(map(int,rng.choice(np.arange(1,61),6,replace=False)))} for _ in contests]
+        for key,val in PredictiveRanking(fake).run(block_sizes).items(): sims[key].append(val["accuracy"])
+    print("\nREAL VS MONTE CARLO")
+    for key,val in real.items():
+        a=np.asarray(sims[key]); p=(np.sum(a>=val["accuracy"])+1)/(len(a)+1)
+        print(f"{key}: real={val['accuracy']:.3f} MC={a.mean():.3f} p_emp={p:.4f}")
+    return real,sims
 
-def test_concurso_a_concurso(contests, min_history=200):
-    print(f"\n🎯 TESTE CONCURSO A CONCURSO (histórico mín: {min_history})")
-    for filtro in ALL_FILTERS:
-        series = np.array([extract_filter(c['dezenas'], filtro) for c in contests], dtype=float)
-        acertos_rev = acertos_tend = total = 0
-        for t in range(min_history, len(contests)-1):
-            history = series[:t+1]; curr = series[t]; nxt = series[t+1]
-            mean_short = np.mean(history[-20:]) if len(history)>=20 else np.mean(history)
-            mean_long = np.mean(history)
-            total += 1
-            if (mean_short > mean_long and nxt < curr) or (mean_short <= mean_long and nxt > curr): acertos_rev += 1
-            if (mean_short > mean_long and nxt > curr) or (mean_short < mean_long and nxt < curr): acertos_tend += 1
-        acc_rev = acertos_rev/total*100 if total>0 else 0
-        acc_tend = acertos_tend/total*100 if total>0 else 0
-        print(f"   {filtro:<12}: reversão={acc_rev:.1f}% tendência={acc_tend:.1f}%")
+def test_next_contest(contests,min_history=200):
+    for filt in FILTERS:
+        x=np.array([feature(c["dezenas"],filt) for c in contests],float); rev=trend=tot=0
+        for t in range(min_history,len(x)-1):
+            short=np.mean(x[max(0,t-19):t+1]); long=np.mean(x[:t+1]); cur=x[t]; nxt=x[t+1]; tot+=1
+            rev+=int((short>long and nxt<cur) or (short<=long and nxt>cur))
+            trend+=int((short>long and nxt>cur) or (short<long and nxt<cur))
+        print(f"{filt:14} reversão={100*rev/max(1,tot):.1f}% tendência={100*trend/max(1,tot):.1f}% n={tot}")
 
 class StructuralPredictor:
-    def __init__(self, contests):
-        self.contests = contests
-    def predict_ranges(self, method='recent'):
-        print(f"\n🔮 STRUCTURAL PREDICTOR (método: {method})")
-        ranges = {}
-        for filtro in ALL_FILTERS:
-            series = np.array([extract_filter(c['dezenas'], filtro) for c in self.contests], dtype=float)
-            lo, hi = FILTER_LIMITS[filtro]
-            if method == 'recent':
-                recent = series[-50:] if len(series)>=50 else series
-                low = int(np.percentile(recent, 25))
-                high = int(np.percentile(recent, 75))
-            elif method == 'ipe':
-                short = np.mean(series[-20:]) if len(series)>=20 else np.mean(series)
-                long = np.mean(series[-200:]) if len(series)>=200 else np.mean(series)
-                ipe = (short - long) / long * 100 if long > 0 else 0
-                center = int(round(short))
-                if ipe > 10:
-                    low, high = center, center
-                elif ipe < -10:
-                    low, high = center, center
-                else:
-                    low, high = center - 1, center + 1
+    def __init__(self,contests): self.contests=contests
+    def ranges(self,method="recent"):
+        out={}
+        for name,(lo,hi) in FILTER_LIMITS.items():
+            x=np.array([feature(c["dezenas"],name) for c in self.contests],float)
+            if not len(x): out[name]=(lo,hi); continue
+            if method=="ipe":
+                short=np.mean(x[-20:]); long=np.mean(x[-200:]); center=round(short)
+                a,b=(center,center) if long and abs((short-long)/long*100)>10 else (center-1,center+1)
             else:
-                low, high = lo, hi
-            ranges[filtro] = (max(lo, low), min(hi, high))
-            print(f"   {filtro:<12}: [{ranges[filtro][0]}, {ranges[filtro][1]}]")
-        return ranges
+                a=int(np.floor(np.percentile(x[-50:],25))); b=int(np.ceil(np.percentile(x[-50:],75)))
+            out[name]=(max(lo,min(hi,a)),max(max(lo,min(hi,a)),min(hi,b)))
+            print(f"{name:14}: {out[name]}")
+        return out
 
-def walk_forward_structural(contests, train_size=TRAIN_SIZE, test_size=TEST_SIZE, step=STEP, premios=None):
-    print(f"\n🔬 WALK‑FORWARD (treino={train_size}, teste={test_size}, passo={step})")
-    results = []
-    start = train_size
-    while start + test_size <= len(contests):
-        train_data = contests[start-train_size:start]
-        test_data = contests[start:start+test_size]
+def walk_forward(contests,train_size=1000,test_size=100,step=50,premios=None):
+    results=[]; start=train_size; fold=0
+    while start+test_size<=len(contests):
+        fold+=1; train=contests[start-train_size:start]; test=contests[start:start+test_size]
         try:
-            predictor = StructuralPredictor(train_data)
-            ranges = predictor.predict_ranges(method='recent')
-            opt = PortfolioOptimizer(train_data, premios)
-            portfolio = opt.optimize(5, 3000, ranges=ranges, use_dpp=True, use_annealing=True)
-            bt = opt.backtest(portfolio, test_data)
-            results.append({'start':start, 'lift':bt['lift'], 'roi':bt['roi'],
-                           '4pts':bt['hit_distribution'].get(4,0), '5pts':bt['hit_distribution'].get(5,0), '6pts':bt['hit_distribution'].get(6,0)})
-            print(f"   Janela {start}: lift={bt['lift']:.3f} ROI={bt['roi']:+.1f}% 4pts={bt['hit_distribution'].get(4,0)} 5pts={bt['hit_distribution'].get(5,0)}")
-        except Exception as e:
-            print(f"   Janela {start}: ERRO - {e}")
-        start += step
+            ranges=StructuralPredictor(train).ranges("recent")
+            opt=PortfolioOptimizer(train,premios,SEED+fold)
+            p=opt.optimize(5,2500,ranges=ranges,annealing_steps=200)
+            r=backtest(p,test,premios); results.append(r)
+            print(f"Fold {fold} concursos {test[0]['concurso']}-{test[-1]['concurso']} ROI={r['roi']:+.1f}% 4/5/6={r['per_bet'][4]}/{r['per_bet'][5]}/{r['per_bet'][6]}")
+        except Exception as e: print(f"Fold {fold}: {e}")
+        start+=step
     if results:
-        print(f"\n📊 RESUMO: Média lift={np.mean([r['lift'] for r in results]):.3f} | Total 5pts={sum(r['5pts'] for r in results)} | Total 6pts={sum(r['6pts'] for r in results)}")
+        print(f"Resumo: folds={len(results)} ROI médio={np.mean([x['roi'] for x in results]):+.2f}%")
     return results
 
-def search_best_fixed_oos(contests, n_fixed=2, top_n=20, train_size=1500, premios=None):
-    print(f"\n🔎 BUSCANDO MELHORES {n_fixed} FIXAS (OUT‑OF‑SAMPLE)")
-    train_data = contests[:train_size]
-    test_data = contests[train_size:]
-    candidates = []
-    for fixed_tuple in tqdm(combinations(range(1,61), n_fixed), desc="Filtrando"):
-        acertos = sum(1 for c in train_data if set(fixed_tuple).issubset(set(c['dezenas'])))
-        freq = acertos/len(train_data)
-        if freq >= 0.01: candidates.append((fixed_tuple, freq))
-    candidates.sort(key=lambda x: x[1], reverse=True)
-    results = []
-    for fixed_tuple, freq in tqdm(candidates[:200], desc="Backtest OOS"):
-        opt = PortfolioOptimizer(train_data, premios)
-        portfolio = opt.optimize(5, 3000, fixed=list(fixed_tuple))
-        bt = opt.backtest(portfolio, test_data)
-        results.append({'fixed':fixed_tuple, 'freq':freq, 'roi':bt['roi'], 'weighted_score':bt['weighted_score']})
-    results.sort(key=lambda x: x['weighted_score'], reverse=True)
-    print(f"\n🏆 TOP {top_n} FIXAS POR SCORE PONDERADO:")
-    for i, res in enumerate(results[:top_n], 1):
-        print(f"   {i}. {res['fixed']} | freq={res['freq']:.2%} | ROI={res['roi']:+.1f}% | Score={res['weighted_score']:.1f}")
-    return results
-
-def search_best_pairs_oos(contests, top_n=20, train_size=1500, premios=None):
-    print(f"\n🔎 BUSCANDO MELHORES PARES (OUT‑OF‑SAMPLE)")
-    train_data = contests[:train_size]
-    test_data = contests[train_size:]
-    freq_pairs = Counter()
-    for c in train_data:
-        freq_pairs.update(combinations(sorted(c['dezenas']), 2))
-    top_pairs = [pair for pair, _ in freq_pairs.most_common(200)]
-    results = []
-    for pair in tqdm(top_pairs, desc="Testando pares"):
-        opt = PortfolioOptimizer(train_data, premios)
-        portfolio = opt.optimize(5, 3000, fixed=list(pair))
-        bt = opt.backtest(portfolio, test_data)
-        results.append({'pair':pair, 'roi':bt['roi'], 'weighted_score':bt['weighted_score']})
-    results.sort(key=lambda x: x['weighted_score'], reverse=True)
-    print(f"\n🏆 TOP {top_n} PARES POR SCORE PONDERADO:")
-    for i, res in enumerate(results[:top_n], 1):
-        print(f"   {i}. {res['pair']} | ROI={res['roi']:+.1f}% | Score={res['weighted_score']:.1f}")
-    return results
-
-def search_best_triples_oos(contests, top_n=20, train_size=1500, premios=None):
-    print(f"\n🔎 BUSCANDO MELHORES TRINCAS (OUT‑OF‑SAMPLE)")
-    train_data = contests[:train_size]
-    test_data = contests[train_size:]
-    freq_triples = Counter()
-    for c in train_data:
-        freq_triples.update(combinations(sorted(c['dezenas']), 3))
-    top_triples = [trip for trip, _ in freq_triples.most_common(200)]
-    results = []
-    for trip in tqdm(top_triples, desc="Testando trincas"):
-        opt = PortfolioOptimizer(train_data, premios)
-        portfolio = opt.optimize(5, 3000, fixed=list(trip))
-        bt = opt.backtest(portfolio, test_data)
-        results.append({'triple':trip, 'roi':bt['roi'], 'weighted_score':bt['weighted_score']})
-    results.sort(key=lambda x: x['weighted_score'], reverse=True)
-    print(f"\n🏆 TOP {top_n} TRINCAS POR SCORE PONDERADO:")
-    for i, res in enumerate(results[:top_n], 1):
-        print(f"   {i}. {res['triple']} | ROI={res['roi']:+.1f}% | Score={res['weighted_score']:.1f}")
+def search_fixed_oos(contests,n_fixed=2,top_n=20,train_size=1500,premios=None):
+    if train_size>=len(contests): print("Histórico insuficiente para OOS."); return []
+    train,test=contests[:train_size],contests[train_size:]
+    counts=Counter()
+    for c in train: counts.update(combinations(c["dezenas"],n_fixed))
+    candidates=[x for x,_ in counts.most_common(60)]
+    results=[]
+    for i,fixed in enumerate(candidates):
+        try:
+            opt=PortfolioOptimizer(train,premios,SEED+i)
+            p=opt.optimize(5,1800,fixed=list(fixed),annealing_steps=150)
+            results.append((fixed,counts[fixed],backtest(p,test,premios)))
+        except Exception: continue
+    results.sort(key=lambda x:(x[2]["per_bet"][6],x[2]["per_bet"][5],x[2]["per_bet"][4],x[2]["roi"]),reverse=True)
+    for i,(f,n,r) in enumerate(results[:top_n],1):
+        print(f"{i:2}. {f} treino={n} | quadras={r['per_bet'][4]} quinas={r['per_bet'][5]} senas={r['per_bet'][6]} ROI={r['roi']:+.1f}%")
     return results
 
 def analyze_cycles(contests):
-    print(f"\n🔄 ANÁLISE DE CICLOS DE COBERTURA")
-    todas_dezenas = set(range(1,61))
-    ciclo_atual = []
-    seen = set()
+    alln=set(range(1,61)); seen=set(); current=[]
     for c in reversed(contests):
-        seen.update(c['dezenas'])
-        ciclo_atual.append(c['concurso'])
-        if seen == todas_dezenas:
-            break
-    faltantes = sorted(todas_dezenas - seen)
-    print(f"   Dezenas ainda não vistas no ciclo atual ({len(faltantes)}): {faltantes[:10]}...")
-    print(f"   Concursos desde o início do ciclo: {len(ciclo_atual)}")
-    ciclos = []
-    seen = set()
-    count = 0
+        seen.update(c["dezenas"]); current.append(c["concurso"])
+        if seen==alln: break
+    print(f"Ciclo atual: {len(current)} concursos | dezenas ausentes={sorted(alln-seen)}")
+    cycles=[]; seen=set(); count=0
     for c in contests:
-        seen.update(c['dezenas'])
-        count += 1
-        if seen == todas_dezenas:
-            ciclos.append(count)
-            seen = set()
-            count = 0
-    if ciclos:
-        c_arr = np.array(ciclos)
-        print(f"   Ciclos históricos: média={np.mean(c_arr):.1f}, mediana={np.median(c_arr):.1f}")
-        print(f"   Percentis: 25%={np.percentile(c_arr,25):.0f}, 50%={np.percentile(c_arr,50):.0f}, 75%={np.percentile(c_arr,75):.0f}, 90%={np.percentile(c_arr,90):.0f}")
-        print(f"   Ciclo atual ({len(ciclo_atual)}): percentil {np.mean(c_arr <= len(ciclo_atual))*100:.0f}%")
-    return ciclos
+        seen.update(c["dezenas"]); count+=1
+        if seen==alln: cycles.append(count); seen=set(); count=0
+    if cycles: print(f"Ciclos completos={len(cycles)} média={np.mean(cycles):.1f} mediana={np.median(cycles):.1f}")
+    return cycles
 
-def monte_carlo_portfolio(contests, n_sim=500, premios=None):
-    print(f"\n🎲 MONTE CARLO DE CARTEIRAS ({n_sim} simulações)")
-    opt = PortfolioOptimizer(contests, premios)
-    portfolio_modelo = opt.optimize(5, 5000, use_dpp=True, use_annealing=True)
-    bt_modelo = opt.backtest(portfolio_modelo, contests[-200:])
-    rois_aleatorios = []
-    for _ in tqdm(range(n_sim), desc="Simulando carteiras aleatórias"):
-        rand_port = [opt.generator.generate_random() for _ in range(5)]
-        bt_rand = opt.backtest(rand_port, contests[-200:])
-        rois_aleatorios.append(bt_rand['roi'])
-    rois_aleatorios = np.array(rois_aleatorios)
-    mean_rand = np.mean(rois_aleatorios)
-    std_rand = np.std(rois_aleatorios)
-    z_score = (bt_modelo['roi'] - mean_rand) / std_rand if std_rand > 0 else 0
-    pct = np.mean(rois_aleatorios <= bt_modelo['roi']) * 100
-    print(f"\n📊 RESULTADO:")
-    print(f"   ROI modelo: {bt_modelo['roi']:+.1f}%")
-    print(f"   ROI médio aleatório: {mean_rand:+.1f}%")
-    print(f"   Z‑score: {z_score:+.2f}")
-    print(f"   Percentil: {pct:.1f}%")
-    if z_score > 2.0:
-        print(f"   🔍 Carteira significativamente superior ao acaso!")
-    else:
-        print(f"   📊 Carteira não supera significativamente o aleatório.")
+def monte_carlo_portfolios(contests,n_sim=200,premios=None):
+    if len(contests)<300: print("Histórico insuficiente."); return None
+    split=int(len(contests)*.70); train,test=contests[:split],contests[split:]
+    model=PortfolioOptimizer(train,premios,SEED).optimize(5,3000,annealing_steps=250)
+    mr=backtest(model,test,premios); random_results=[]
+    rng=random.Random(SEED+1)
+    for i in range(n_sim):
+        gen=Generator(rng.randrange(1,2**31)); pool=gen.pool(500)
+        if len(pool)>=5: random_results.append(backtest(rng.sample(pool,5),test,premios))
+    if not random_results: print("Não foi possível gerar controles aleatórios."); return None
+    rois=np.array([x["roi"] for x in random_results])
+    p=(np.sum(rois>=mr["roi"])+1)/(len(rois)+1)
+    print_bt(mr,"MODELO — TESTE INTACTO")
+    print(f"Carteiras aleatórias: ROI médio={rois.mean():+.2f}% desvio={rois.std(ddof=1):.2f} percentil={100*np.mean(rois<=mr['roi']):.1f}% p_emp={p:.4f}")
+    return mr,random_results
 
-# ============================================================
-# INTERFACE PRINCIPAL
-# ============================================================
+def ask_int(prompt,default,lo=None,hi=None):
+    v=int(input(f"{prompt} [{default}]: ").strip() or default)
+    if lo is not None and v<lo: raise ValueError(f"Mínimo: {lo}")
+    if hi is not None and v>hi: raise ValueError(f"Máximo: {hi}")
+    return v
+
+def ask_ranges():
+    if input("Aplicar filtros estruturais? (s/N): ").strip().lower()!="s": return None
+    out={}
+    for name,(lo,hi) in FILTER_LIMITS.items():
+        raw=input(f"{name} min,max [{lo},{hi}] (ENTER ignora): ").strip()
+        if raw:
+            a,b=map(int,raw.replace(";",",").split(","))
+            if a>b or a<lo or b>hi: raise ValueError(f"Faixa inválida para {name}.")
+            out[name]=(a,b)
+    return out or None
+
+def generate_menu(contests,premios):
+    fixed=parse_numbers(input("Fixas: ")); semi=parse_numbers(input("Semifixas: "))
+    mi=ask_int("Mínimo semifixas",0,0,len(semi)) if semi else 0
+    ma=ask_int("Máximo semifixas",len(semi),mi,len(semi)) if semi else 0
+    excluded=parse_numbers(input("Excluídas: ")); ranges=ask_ranges()
+    ng=ask_int("Quantidade de jogos",5,1,100)
+    nc=ask_int("Candidatos",5000,ng,100000)
+    steps=ask_int("Passos Annealing",300,0,10000)
+    opt=PortfolioOptimizer(contests,premios,SEED)
+    p=opt.optimize(ng,nc,fixed,ranges,semi,mi,ma,excluded,True,steps)
+    for i,g in enumerate(p,1): print(f"{i:02}. "+" ".join(f"{x:02}" for x in g))
+    ok,msg=validate_portfolio(p,fixed=fixed,semi=semi,excluded=excluded,min_semi=mi,max_semi=ma,ranges=ranges)
+    print(f"Validação: {msg} | Fitness descritivo={fitness(p):.6f}")
+    return p
+
 def main():
-    print("="*70)
-    print("🔬 MEGA‑SENA LAB v2.2")
-    print("   CORRIGIDO: FIXAS PRESERVADAS + LIMITES + SCORE PONDERADO + SEMIFIXAS/EXCLUÍDAS")
-    print("="*70)
-    contests = load_megasena('resultados_megasena.csv')
-    if not contests:
-        print("❌ Nenhum concurso disponível.")
-        return
-    premios = load_premios('premios_megasena.csv')
-    print(f"\n📂 {len(contests)} concursos")
-    print(f"📌 Último: {contests[-1]['concurso']} - {contests[-1]['dezenas']}")
-
+    print("="*68); print(f"MEGA-SENA LAB v{VERSION}"); print("="*68)
+    file=input("Arquivo resultados [resultados_megasena.csv]: ").strip() or "resultados_megasena.csv"
+    contests=load_results(file)
+    if not contests: return
+    prizes=load_prizes(input("Arquivo prêmios [premios_megasena.csv]: ").strip() or "premios_megasena.csv")
     while True:
-        print("\n" + "="*70)
-        print("MENU PRINCIPAL")
-        print("="*70)
-        print("1. Gerar carteira otimizada (Mahalanobis + DPP + Annealing + Fitness)")
-        print("2. Backtest nos últimos 200 concursos")
-        print("3. Ranking de poder preditivo")
-        print("4. Controle Monte Carlo")
-        print("5. Teste concurso a concurso")
-        print("6. Structural Predictor")
-        print("7. Walk‑Forward do Structural Predictor")
-        print("8. Buscar melhores fixas (OOS)")
-        print("9. Buscar melhores pares (OOS)")
-        print("10. Buscar melhores trincas (OOS)")
-        print("11. Análise de ciclos de cobertura")
-        print("12. Monte Carlo de carteiras")
-        print("0. Sair")
-        op = input("Escolha: ").strip()
+        print("""
+1. Gerar carteira otimizada
+2. Backtest temporal treino/teste
+3. Ranking de poder preditivo
+4. Controle Monte Carlo dos padrões
+5. Teste concurso a concurso
+6. Structural Predictor
+7. Walk-forward Structural Predictor
+8. Buscar melhores fixas OOS
+9. Buscar melhores pares OOS
+10. Buscar melhores trincas OOS
+11. Análise de ciclos
+12. Monte Carlo de carteiras em teste intocado
+0. Sair""")
+        op=input("Escolha: ").strip()
+        try:
+            if op=="1": generate_menu(contests,prizes)
+            elif op=="2":
+                split=ask_int("Concursos no treino",int(len(contests)*.7),100,len(contests)-1)
+                ng=ask_int("Jogos",5,1,100); nc=ask_int("Candidatos",3000,ng,100000)
+                opt=PortfolioOptimizer(contests[:split],prizes,SEED)
+                p=opt.optimize(ng,nc)
+                print_bt(backtest(p,contests[split:],prizes),"BACKTEST OOS")
+            elif op=="3":
+                raw=input("Blocos [50,100,200,500]: ").strip()
+                PredictiveRanking(contests).run(tuple(map(int,raw.split(","))) if raw else (50,100,200,500))
+            elif op=="4": monte_carlo_patterns(contests,ask_int("Simulações",100,1,5000))
+            elif op=="5": test_next_contest(contests,ask_int("Histórico mínimo",200,1))
+            elif op=="6":
+                method="ipe" if input("Método 1=recente, 2=IPE [1]: ").strip()=="2" else "recent"
+                StructuralPredictor(contests).ranges(method)
+            elif op=="7":
+                walk_forward(contests,ask_int("Treino",1000,100),ask_int("Teste",100,1),ask_int("Passo",50,1),prizes)
+            elif op=="8":
+                nf=ask_int("Quantidade fixas",2,1,3); split=ask_int("Tamanho treino",int(len(contests)*.7),100,len(contests)-1)
+                search_fixed_oos(contests,nf,20,split,prizes)
+            elif op=="9":
+                split=ask_int("Tamanho treino",int(len(contests)*.7),100,len(contests)-1); search_fixed_oos(contests,2,20,split,prizes)
+            elif op=="10":
+                split=ask_int("Tamanho treino",int(len(contests)*.7),100,len(contests)-1); search_fixed_oos(contests,3,20,split,prizes)
+            elif op=="11": analyze_cycles(contests)
+            elif op=="12": monte_carlo_portfolios(contests,ask_int("Carteiras aleatórias",200,10,10000),prizes)
+            elif op=="0": break
+            else: print("Opção inválida.")
+        except KeyboardInterrupt: print("Operação interrompida.")
+        except Exception as e: print(f"ERRO: {type(e).__name__}: {e}")
 
-        if op == '1':
-            print("\n--- GERAÇÃO DE CARTEIRA OTIMIZADA ---")
-            fixed_str = input("   Dezenas fixas (ex: 10,25,45 ou ENTER): ").strip()
-            fixed = [int(x) for x in fixed_str.split(',')] if fixed_str else []
-
-            semifixed_str = input("   Dezenas semifixas (ex: 3,17,28,39,52 ou ENTER): ").strip()
-            semifixed = [int(x) for x in semifixed_str.split(',')] if semifixed_str else []
-
-            if semifixed:
-                try:
-                    min_semifixed = int(input(f"   Mínimo de semifixas [0-{len(semifixed)}]: ").strip() or "0")
-                    max_semifixed = int(input(f"   Máximo de semifixas [0-{len(semifixed)}]: ").strip() or str(len(semifixed)))
-                except:
-                    min_semifixed = 0
-                    max_semifixed = len(semifixed)
-            else:
-                min_semifixed = 0
-                max_semifixed = None
-
-            excl_str = input("   Dezenas excluídas (ex: 7,13,27 ou ENTER): ").strip()
-            excluded = [int(x) for x in excl_str.split(',')] if excl_str else []
-
-            opt = PortfolioOptimizer(contests, premios)
-            portfolio = opt.optimize(5, 5000,
-                                     fixed=fixed if fixed else None,
-                                     semifixed=semifixed if semifixed else None,
-                                     min_semifixed=min_semifixed,
-                                     max_semifixed=max_semifixed,
-                                     excluded=excluded if excluded else None,
-                                     use_dpp=True, use_annealing=True)
-            # Verificação rápida
-            if fixed:
-                for i, g in enumerate(portfolio, 1):
-                    assert set(fixed).issubset(set(g)), f"Jogo {i} não contém as fixas!"
-            if excluded:
-                for i, g in enumerate(portfolio, 1):
-                    assert not (set(excluded) & set(g)), f"Jogo {i} contém excluída!"
-            for i, g in enumerate(portfolio, 1):
-                p = sum(1 for x in g if x%2==0)
-                pr = sum(1 for x in g if x in PRIMES)
-                print(f" {i}. {g} | P:{p} Pr:{pr}")
-            if len(contests) > 200:
-                bt = opt.backtest(portfolio, contests[-200:])
-                print(f"\n🔬 BACKTEST (200): Lift={bt['lift']:.2f}x | ROI={bt['roi']:+.1f}% | Score={bt['weighted_score']:.1f}")
-
-        elif op == '2':
-            opt = PortfolioOptimizer(contests, premios)
-            portfolio = opt.optimize(5, 5000, use_dpp=True, use_annealing=True)
-            bt = opt.backtest(portfolio, contests[-200:])
-            print(f"\n🔬 BACKTEST (200): Lift={bt['lift']:.2f}x | ROI={bt['roi']:+.1f}%")
-            print(f"   4pts={bt['hit_distribution'].get(4,0)} 5pts={bt['hit_distribution'].get(5,0)} 6pts={bt['hit_distribution'].get(6,0)}")
-
-        elif op == '3':
-            blocos_str = input("\n   Blocos (ex: 50,100,200) [50,100,200]: ").strip()
-            try: block_sizes = [int(x) for x in blocos_str.split(',')] if blocos_str else [50,100,200]
-            except: block_sizes = [50,100,200]
-            PredictiveRanking(contests).rank_predictive_power(block_sizes)
-
-        elif op == '4':
-            try: n_sim = int(input("\n   Simulações [50]: ").strip() or "50")
-            except: n_sim = 50
-            monte_carlo_control(contests, n_sim)
-
-        elif op == '5':
-            try: min_hist = int(input("\n   Histórico mínimo [200]: ").strip() or "200")
-            except: min_hist = 200
-            test_concurso_a_concurso(contests, min_hist)
-
-        elif op == '6':
-            print("\n   Método: 1. Recente  2. IPE")
-            metodo = input("   Escolha [1]: ").strip() or "1"
-            method = 'recent' if metodo == '1' else 'ipe'
-            StructuralPredictor(contests).predict_ranges(method=method)
-
-        elif op == '7':
-            walk_forward_structural(contests, premios=premios)
-
-        elif op == '8':
-            try: n_fixed = int(input("\n   Quantas fixas (1,2,3): ").strip())
-            except: n_fixed = 2
-            search_best_fixed_oos(contests, n_fixed, premios=premios)
-
-        elif op == '9':
-            search_best_pairs_oos(contests, premios=premios)
-
-        elif op == '10':
-            search_best_triples_oos(contests, premios=premios)
-
-        elif op == '11':
-            analyze_cycles(contests)
-
-        elif op == '12':
-            monte_carlo_portfolio(contests, premios=premios)
-
-        elif op == '0':
-            break
-        else:
-            print("Opção inválida.")
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__": main()
