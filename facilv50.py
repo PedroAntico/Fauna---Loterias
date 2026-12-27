@@ -2,29 +2,32 @@
 # -*- coding: utf-8 -*-
 
 """
-LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.2.2
+LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.2.3
+
+EVOLUÇÃO v50.2.2 → v50.2.3:
+✅ #18 freeze_portfolio: grava carteira + meta em JSON imutável
+       (seed, jogos, hash, método, parâmetros, timestamp).
+✅ #19 load_frozen_portfolio: recarrega carteira congelada.
+✅ #20 validate_frozen_seed: validação independente —
+       backtest completo (hits 11–15) + null same-pool com
+       p-valor empírico, distribuição de nulos e janelas
+       temporais opcionais. NÃO usa o conjunto que elegeu a seed.
+✅ #21 print_validation_report: relatório legível da validação.
+✅ #22 Aviso explícito: p-valores do seed search NÃO substituem
+       validação out-of-sample com nulo do mesmo pool.
 
 EVOLUÇÃO v50.2.1 → v50.2.2:
-✅ #13 Seed Search real: seed externa controla mc_master_seed no
-       caminho mc_multiseed_*. Antes, search_best_seeds ignorava a
-       seed externa e todas as carteiras colapsavam no mesmo
-       master=20260101.
-✅ #14 Auditoria de carteiras no seed search: hash + contagem de
-       carteiras únicas (detecta colapso).
-✅ #15 Métricas 13/14/15: hits_13, hits_14, hits_15,
-       draws_with_14plus, draws_with_15 no backtest e ranking.
-✅ #16 p-valor: não zerar quando n_seeds=1; relatório mais claro.
+✅ #13 Seed Search real: seed externa controla mc_master_seed.
+✅ #14 Auditoria de carteiras (hash + únicas).
+✅ #15 Métricas 13/14/15 no backtest e ranking.
+✅ #16 p-valor: não zerar quando n_seeds=1.
 ✅ #17 Versionamento e avisos atualizados.
 
 EVOLUÇÃO v50.2.0 → v50.2.1:
-✅ #12 search_best_seeds: pesquisa de seeds por backtest temporal.
+✅ #12 search_best_seeds.
 
 EVOLUÇÃO v50.1.4 → v50.2.0:
-✅ #7  Split treino/hold-out em select_mc_coverage (80/20).
-✅ #8  LS 1x1 + 2x2 habilitada no caminho mc_coverage_12.
-✅ #9  select_mc_coverage_multiseed com numpy.random.SeedSequence.
-✅ #10 null_same_pool_baseline (braço 0).
-✅ #11 warn_mc_coverage_semantics (banner de UI).
+✅ #7–#11 split holdout, LS, multiseed, null same-pool, warn MC.
 
 AVISO MATEMÁTICO:
   Cobertura NÃO aumenta a probabilidade de um sorteio individual.
@@ -33,6 +36,8 @@ AVISO MATEMÁTICO:
   nulo condicionado ao mesmo pool (braço 0).
   Seed search com métrica mean_hits ≈ 9,0 (esperado teórico) NÃO
   demonstra vantagem; use hits_14 / draws_with_14plus / hits_15.
+  O p-valor do seed search mede outlier ENTRE as seeds testadas;
+  NÃO prova superioridade ao acaso. Use validate_frozen_seed().
 """
 
 import numpy as np
@@ -46,6 +51,9 @@ import warnings
 import csv
 import py_compile
 import tempfile
+import json
+import hashlib
+from datetime import datetime, timezone
 from math import comb, erf
 
 warnings.filterwarnings('ignore', category=RuntimeWarning)
@@ -2403,7 +2411,7 @@ def print_null_comparison(r, label="Carteira"):
 
 
 def print_seed_search_results(top, audit, label="Seed Search"):
-    """Formata e imprime o resultado de search_best_seeds(). v50.2.2"""
+    """Formata e imprime o resultado de search_best_seeds(). v50.2.3"""
     if not top:
         print(f"\n⚠️ {label}: sem resultados")
         return
@@ -2417,6 +2425,10 @@ def print_seed_search_results(top, audit, label="Seed Search"):
     sig = "🔍" if audit['p_bonferroni'] < 0.05 else "⚠️"
     print(f"   p_nom={audit['p_nominal']:.4f} "
           f"p_bonf={audit['p_bonferroni']:.4f} {sig}")
+    print(f"   ⚠️  p-valores medem outlier ENTRE as seeds testadas, "
+          f"NÃO superioridade ao acaso.")
+    print(f"   → Congele a melhor e use validate_frozen_seed() "
+          f"em test_draws independentes.")
     if audit.get('n_unique_portfolios', 999) < audit.get('seeds_valid', 0):
         print(f"   ⚠️  COLAPSO: só {audit['n_unique_portfolios']} carteiras "
               f"distintas em {audit['seeds_valid']} seeds")
@@ -2428,6 +2440,285 @@ def print_seed_search_results(top, audit, label="Seed Search"):
               f"h15={r.get('hits_15',0)} d14+={r.get('draws_with_14plus',0)} "
               f"wins={r['draws_with_win_rate']:.4f} "
               f"roi={r['roi']:+.2f}% hash={r.get('portfolio_hash','?')}")
+
+
+# ============================================================
+# FREEZE / VALIDATE (v50.2.3 #18–#21)
+# ============================================================
+def _portfolio_canonical_key(portfolio):
+    """Tupla canônica ordenada para hash estável."""
+    return tuple(tuple(sorted(int(x) for x in g)) for g in
+                 sorted(tuple(sorted(int(x) for x in g)) for g in portfolio))
+
+
+def portfolio_hash(portfolio):
+    """SHA1 curto (12 chars) da carteira canônica."""
+    key = _portfolio_canonical_key(portfolio)
+    return hashlib.sha1(repr(key).encode('utf-8')).hexdigest()[:12]
+
+
+def freeze_portfolio(portfolio, seed=None, method=None, meta=None,
+                     out_path=None, label=None, verbose=True):
+    """
+    Grava carteira + metadados em JSON imutável (v50.2.3 #18).
+
+    O arquivo contém: jogos, seed, método, hash, timestamp UTC,
+    e quaisquer campos extras em `meta`. Após gravar, a carteira
+    NÃO deve ser alterada — use validate_frozen_seed() para testá-la.
+
+    Retorna o dict congelado (e grava em out_path se fornecido).
+    """
+    games = [list(sorted(int(x) for x in g)) for g in portfolio]
+    for g in games:
+        if len(g) != 15 or len(set(g)) != 15:
+            raise ValueError(f"Jogo inválido na carteira: {g}")
+        if any(x < 1 or x > 25 for x in g):
+            raise ValueError(f"Dezena fora de [1,25]: {g}")
+
+    ph = portfolio_hash(games)
+    record = {
+        'version': '50.2.3',
+        'label': label or f'seed_{seed}' if seed is not None else 'carteira',
+        'seed': int(seed) if seed is not None else None,
+        'method': method,
+        'n_games': len(games),
+        'portfolio': games,
+        'portfolio_hash': ph,
+        'frozen_at_utc': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'meta': dict(meta) if meta else {},
+    }
+    if out_path is None:
+        out_path = f"frozen_{ph}_{record['label']}.json"
+    abs_path = os.path.abspath(out_path)
+    with open(abs_path, 'w', encoding='utf-8') as f:
+        json.dump(record, f, ensure_ascii=False, indent=2)
+    if verbose:
+        print(f"\n❄️  CARTEIRA CONGELADA → {abs_path}")
+        print(f"   hash={ph} seed={seed} method={method} n={len(games)}")
+        for i, g in enumerate(games, 1):
+            print(f"   J{i}: {' '.join(f'{x:02d}' for x in g)}")
+    return record
+
+
+def load_frozen_portfolio(path, verbose=True):
+    """
+    Recarrega carteira congelada (v50.2.3 #19).
+    Verifica integridade do hash.
+    """
+    with open(path, 'r', encoding='utf-8') as f:
+        record = json.load(f)
+    games = record.get('portfolio') or []
+    if not games:
+        raise ValueError(f"Arquivo sem portfolio: {path}")
+    expected = record.get('portfolio_hash')
+    actual = portfolio_hash(games)
+    if expected and expected != actual:
+        raise ValueError(
+            f"Hash divergente: arquivo={expected} recalculado={actual}. "
+            f"A carteira pode ter sido alterada.")
+    if verbose:
+        print(f"\n🔓 CARTEIRA CARREGADA ← {path}")
+        print(f"   hash={actual} seed={record.get('seed')} "
+              f"method={record.get('method')} n={len(games)}")
+        print(f"   frozen_at={record.get('frozen_at_utc')}")
+    return record
+
+
+def validate_frozen_seed(portfolio, test_draws, candidate_pool=None,
+                         n_null=1000, seed=42,
+                         metrics=None, window_size=None,
+                         verbose=True):
+    """
+    Validação independente de carteira congelada (v50.2.3 #20).
+
+    1. Backtest completo nos test_draws (hits 11–15, draws_with_14plus, etc.).
+    2. Null same-pool: n_null carteiras aleatórias do candidate_pool
+       (ou unrestricted se pool=None), avaliadas nos MESMOS test_draws.
+    3. p-valor empírico para cada métrica:
+         p = (1 + #{null >= real}) / (n_null + 1)
+    4. Opcional: janelas temporais de window_size concursos.
+
+    ⚠️ Os test_draws NÃO devem ser os mesmos usados para ELEGER a seed
+       no seed search. Use um hold-out posterior ou período separado.
+
+    Retorna dict com 'real', 'null', 'p_values', 'windows' (se houver).
+    """
+    if metrics is None:
+        metrics = [
+            'draws_with_win_rate', 'mean_hits', 'n_success',
+            'hits_11', 'hits_12', 'hits_13', 'hits_14', 'hits_15',
+            'draws_with_14plus', 'draws_with_15',
+        ]
+    if not portfolio:
+        raise ValueError("portfolio vazio")
+    if not test_draws:
+        raise ValueError("test_draws vazio")
+
+    # --- real ---
+    real_bt = backtest_portfolio(portfolio, test_draws)
+    # expand hit_distribution into hits_11..hits_15 for convenience
+    hd = real_bt.get('hit_distribution') or {}
+    for k in range(11, 16):
+        real_bt.setdefault(f'hits_{k}', hd.get(k, 0))
+
+    # --- nulls ---
+    rng_py = random.Random(seed)
+    n_games = len(portfolio)
+    null_results = {m: [] for m in metrics}
+    n_ok = 0
+    t0 = time.time()
+    for i in range(n_null):
+        try:
+            if candidate_pool is not None:
+                if len(candidate_pool) < n_games:
+                    continue
+                null_port = rng_py.sample(list(candidate_pool), n_games)
+            else:
+                null_port = random_portfolio_unrestricted(
+                    n_games, np.random.default_rng(rng_py.randint(0, 2**31 - 1)))
+            bt = backtest_portfolio(null_port, test_draws)
+            hd_n = bt.get('hit_distribution') or {}
+            for k in range(11, 16):
+                bt.setdefault(f'hits_{k}', hd_n.get(k, 0))
+            for m in metrics:
+                null_results[m].append(float(bt.get(m, 0)))
+            n_ok += 1
+        except Exception:
+            continue
+        if verbose and (i + 1) % max(1, n_null // 10) == 0:
+            print(f"   [null] {i+1}/{n_null}", flush=True)
+
+    if n_ok < 10:
+        raise RuntimeError(f"Poucos nulos válidos: {n_ok}")
+
+    p_values = {}
+    null_summary = {}
+    for m in metrics:
+        arr = np.array(null_results[m], dtype=np.float64)
+        real_val = float(real_bt.get(m, 0))
+        # one-sided: P(null >= real)
+        p = (1.0 + float(np.sum(arr >= real_val))) / (len(arr) + 1.0)
+        p_values[m] = p
+        null_summary[m] = {
+            'mean': float(arr.mean()),
+            'std': float(arr.std()),
+            'p05': float(np.percentile(arr, 5)),
+            'p50': float(np.percentile(arr, 50)),
+            'p95': float(np.percentile(arr, 95)),
+            'p99': float(np.percentile(arr, 99)),
+            'max': float(arr.max()),
+            'real': real_val,
+            'p_value': p,
+        }
+
+    # --- temporal windows (optional) ---
+    windows = []
+    if window_size is not None and window_size > 0:
+        n_d = len(test_draws)
+        min_window = max(1, min(window_size // 4, 5))
+        for start in range(0, n_d, window_size):
+            end = min(start + window_size, n_d)
+            if end - start < min_window:
+                break
+            w_draws = test_draws[start:end]
+            w_bt = backtest_portfolio(portfolio, w_draws)
+            hd_w = w_bt.get('hit_distribution') or {}
+            for k in range(11, 16):
+                w_bt.setdefault(f'hits_{k}', hd_w.get(k, 0))
+            # label by concurso range if available
+            c0 = w_draws[0].get('concurso', start)
+            c1 = w_draws[-1].get('concurso', end - 1)
+            windows.append({
+                'start_idx': start, 'end_idx': end,
+                'concurso_from': c0, 'concurso_to': c1,
+                'n_draws': end - start,
+                'hits_13': w_bt.get('hits_13', 0),
+                'hits_14': w_bt.get('hits_14', 0),
+                'hits_15': w_bt.get('hits_15', 0),
+                'draws_with_14plus': w_bt.get('draws_with_14plus', 0),
+                'draws_with_15': w_bt.get('draws_with_15', 0),
+                'draws_with_win_rate': w_bt.get('draws_with_win_rate', 0),
+                'mean_hits': w_bt.get('mean_hits', 0),
+            })
+
+    elapsed = time.time() - t0
+    result = {
+        'portfolio_hash': portfolio_hash(portfolio),
+        'n_games': n_games,
+        'n_test': len(test_draws),
+        'n_null': n_ok,
+        'null_seed': seed,
+        'from_pool': candidate_pool is not None,
+        'real': real_bt,
+        'null_summary': null_summary,
+        'p_values': p_values,
+        'windows': windows,
+        'time_s': elapsed,
+    }
+    if verbose:
+        print_validation_report(result)
+    return result
+
+
+def print_validation_report(r, label="Validação"):
+    """Relatório legível de validate_frozen_seed() (v50.2.3 #21)."""
+    if r is None:
+        return
+    print(f"\n{'=' * 64}")
+    print(f"🔬 VALIDAÇÃO INDEPENDENTE — {label}")
+    print(f"{'=' * 64}")
+    print(f"   hash={r['portfolio_hash']} n_games={r['n_games']} "
+          f"n_test={r['n_test']} n_null={r['n_null']} "
+          f"pool={'sim' if r['from_pool'] else 'irrestrito'}")
+    real = r['real']
+    print(f"\n   📊 BACKTEST REAL")
+    print(f"      wins={real.get('draws_with_win', 0)}/{real.get('n_test', 0)} "
+          f"({real.get('draws_with_win_rate', 0)*100:.1f}%) "
+          f"hits_médio={real.get('mean_hits', 0):.3f}")
+    print(f"      hits: 11={real.get('hits_11', 0)} 12={real.get('hits_12', 0)} "
+          f"13={real.get('hits_13', 0)} 14={real.get('hits_14', 0)} "
+          f"15={real.get('hits_15', 0)}")
+    print(f"      draws_with_14plus={real.get('draws_with_14plus', 0)} "
+          f"draws_with_15={real.get('draws_with_15', 0)}")
+    print(f"      ROI={real.get('roi', 0):+.2f}% "
+          f"{'(parcial)' if real.get('roi_parcial') else ''}")
+
+    print(f"\n   🎲 NULO (mesmo pool={r['from_pool']})")
+    key_metrics = [
+        'draws_with_win_rate', 'hits_13', 'hits_14', 'hits_15',
+        'draws_with_14plus', 'draws_with_15', 'mean_hits',
+    ]
+    print(f"      {'métrica':<22} {'real':>8} {'μ_nulo':>8} {'P95':>8} "
+          f"{'p-val':>8}  sig")
+    for m in key_metrics:
+        ns = r['null_summary'].get(m)
+        if ns is None:
+            continue
+        sig = "🔍" if ns['p_value'] < 0.05 else "  "
+        print(f"      {m:<22} {ns['real']:8.4f} {ns['mean']:8.4f} "
+              f"{ns['p95']:8.4f} {ns['p_value']:8.4f}  {sig}")
+
+    if r.get('windows'):
+        print(f"\n   📅 JANELAS TEMPORAIS ({len(r['windows'])})")
+        for w in r['windows']:
+            print(f"      conc {w['concurso_from']}–{w['concurso_to']} "
+                  f"(n={w['n_draws']}): "
+                  f"h13={w['hits_13']} h14={w['hits_14']} h15={w['hits_15']} "
+                  f"d14+={w['draws_with_14plus']} "
+                  f"wins={w['draws_with_win_rate']*100:.1f}% "
+                  f"μ={w['mean_hits']:.2f}")
+
+    # expected hits_14 under fair model
+    n_g = r['n_games']
+    n_t = r['n_test']
+    p14 = 15 * 10 / TOTAL_COMBOS  # exactly 14
+    exp14 = n_g * n_t * p14
+    print(f"\n   📐 EXPECTATIVA TEÓRICA (sorteio justo)")
+    print(f"      E[hits_14] ≈ {exp14:.3f}  "
+          f"(P(14)={p14*100:.5f}% × {n_g} jogos × {n_t} concursos)")
+    print(f"      observado hits_14={real.get('hits_14', 0)}")
+    print(f"   tempo={r['time_s']:.1f}s")
+    print(f"{'=' * 64}")
 
 
 # ============================================================
@@ -2540,11 +2831,11 @@ def _ask_optional_int_list(prompt):
 
 
 # ============================================================
-# PRE-PUBLICATION TESTS (30 em v50.2.2; 29 em v50.2.1; 28 em v50.2.0)
+# PRE-PUBLICATION TESTS (32 em v50.2.3; 30 em v50.2.2; 29 em v50.2.1)
 # ============================================================
 def run_pre_publication_tests(contests):
     print("\n" + "=" * 70)
-    print("🧪 PRE-PUBLICATION TESTS v50.2.2")
+    print("🧪 PRE-PUBLICATION TESTS v50.2.3")
     print("=" * 70)
     results = []
 
@@ -3081,6 +3372,56 @@ def run_pre_publication_tests(contests):
     except Exception as e:
         results.append(("hits_14_15_metrics", False, str(e)[:60]))
 
+    # 31. v50.2.3 — freeze / load round-trip
+    try:
+        port_f = [list(range(1, 16)), list(range(2, 17))]
+        tmp_f = tempfile.NamedTemporaryFile(
+            mode='w', suffix='.json', delete=False, encoding='utf-8')
+        tmp_f.close()
+        rec = freeze_portfolio(
+            port_f, seed=4217708714, method='mc_multiseed_12',
+            meta={'n_draws': 100000, 'note': 'test'},
+            out_path=tmp_f.name, verbose=False)
+        loaded = load_frozen_portfolio(tmp_f.name, verbose=False)
+        os.unlink(tmp_f.name)
+        ok = (rec['portfolio_hash'] == loaded['portfolio_hash']
+              and loaded['seed'] == 4217708714
+              and loaded['portfolio'] == port_f
+              and loaded['meta'].get('n_draws') == 100000)
+        results.append(("freeze_load_roundtrip", ok,
+                        f"hash={rec['portfolio_hash']} seed={loaded['seed']}"))
+    except Exception as e:
+        results.append(("freeze_load_roundtrip", False, str(e)[:60]))
+
+    # 32. v50.2.3 — validate_frozen_seed basic
+    try:
+        port_v = [list(range(1, 16))]
+        draws_v = [
+            {'concurso': 1, 'dezenas': list(range(1, 15)) + [25]},
+            {'concurso': 2, 'dezenas': list(range(1, 16))},
+            {'concurso': 3, 'dezenas': list(range(1, 13)) + [20, 21, 22]},
+            {'concurso': 4, 'dezenas': list(range(3, 18))},
+            {'concurso': 5, 'dezenas': list(range(5, 20))},
+        ]
+        pool_v = [list(range(1, 16)), list(range(2, 17)),
+                  list(range(3, 18)), list(range(4, 19)),
+                  list(range(5, 20)), list(range(6, 21))]
+        vr = validate_frozen_seed(
+            port_v, draws_v, candidate_pool=pool_v,
+            n_null=50, seed=7, window_size=2, verbose=False)
+        ok = (vr['n_null'] >= 40
+              and 'hits_14' in vr['p_values']
+              and 'draws_with_14plus' in vr['p_values']
+              and vr['real']['hits_14'] == 1
+              and vr['real']['hits_15'] == 1
+              and len(vr['windows']) >= 1
+              and vr['from_pool'] is True)
+        results.append(("validate_frozen_seed_basic", ok,
+                        f"n_null={vr['n_null']} p14={vr['p_values'].get('hits_14', 1):.3f} "
+                        f"windows={len(vr['windows'])}"))
+    except Exception as e:
+        results.append(("validate_frozen_seed_basic", False, str(e)[:60]))
+
     # --- Sumário ---
     passed = sum(1 for _, ok, _ in results if ok)
     print("\n" + "=" * 70)
@@ -3096,7 +3437,7 @@ def run_pre_publication_tests(contests):
 # ============================================================
 def main():
     print("=" * 70)
-    print("LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL v50.2.2")
+    print("LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL v50.2.3")
     print("=" * 70)
 
     contests = load_all_contests() or []
@@ -3236,6 +3577,75 @@ def main():
                                  'apply_history_filter': False},
                 verbose=True)
             print_seed_search_results(top_ss, audit_ss, label=method)
+
+            # --- Congelar melhor seed (opcional) ---
+            if top_ss and input(
+                    "\nCongelar a melhor seed encontrada? (s/n) [n]: "
+            ).strip().lower() == 's':
+                best = top_ss[0]
+                freeze_portfolio(
+                    best['portfolio'],
+                    seed=best['seed'],
+                    method=method,
+                    meta={
+                        'metric': metric,
+                        'metric_value': best['metric_value'],
+                        'hits_13': best.get('hits_13'),
+                        'hits_14': best.get('hits_14'),
+                        'hits_15': best.get('hits_15'),
+                        'draws_with_14plus': best.get('draws_with_14plus'),
+                        'n_test_search': audit_ss.get('test_draws'),
+                        'mc_n_draws': mc_n_draws,
+                        'mc_n_seeds': mc_seeds,
+                        'p_bonferroni_search': audit_ss.get('p_bonferroni'),
+                        'aviso': (
+                            'Esta carteira foi ELEITA no seed search. '
+                            'Valide em test_draws INDEPENDENTES '
+                            '(não os mesmos usados no ranking).'
+                        ),
+                    },
+                    verbose=True)
+
+    # --- Validar carteira congelada (opcional) ---
+    if input("\nValidar carteira congelada (JSON)? (s/n) [n]: ").strip().lower() == 's':
+        fpath = input("Caminho do JSON congelado: ").strip()
+        if not fpath or not os.path.isfile(fpath):
+            print(f"⚠️  Arquivo não encontrado: {fpath!r}")
+        else:
+            try:
+                rec = load_frozen_portfolio(fpath, verbose=True)
+                port_v = rec['portfolio']
+            except Exception as e:
+                print(f"⚠️  Erro ao carregar: {e}")
+                port_v = None
+            if port_v and contests:
+                try:
+                    n_test_v = int(input(
+                        f"n_test draws [ENTER={min(len(contests), 100)}]: "
+                    ).strip() or str(min(len(contests), 100)))
+                except ValueError:
+                    n_test_v = min(len(contests), 100)
+                test_v = contests[-n_test_v:]
+                try:
+                    n_null_v = int(input("n_null [1000]: ").strip() or "1000")
+                except ValueError:
+                    n_null_v = 1000
+                try:
+                    w_size = input("window_size (ENTER=sem janelas): ").strip()
+                    w_size = int(w_size) if w_size else None
+                except ValueError:
+                    w_size = None
+                # Prefer same pool if available
+                pool_v = pool if 'pool' in dir() and pool else None
+                if pool_v is None:
+                    print("   (sem pool → nulo irrestrito)")
+                print(f"\n⚠️  Use test_draws que a seed NÃO viu na eleição.")
+                validate_frozen_seed(
+                    port_v, test_v, candidate_pool=pool_v,
+                    n_null=n_null_v, seed=42,
+                    window_size=w_size, verbose=True)
+            elif port_v:
+                print("⚠️  Sem contests para validação.")
 
 
 if __name__ == '__main__':
