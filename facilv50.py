@@ -2,15 +2,22 @@
 # -*- coding: utf-8 -*-
 
 """
-LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.2.1
+LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL – v50.2.2
+
+EVOLUÇÃO v50.2.1 → v50.2.2:
+✅ #13 Seed Search real: seed externa controla mc_master_seed no
+       caminho mc_multiseed_*. Antes, search_best_seeds ignorava a
+       seed externa e todas as carteiras colapsavam no mesmo
+       master=20260101.
+✅ #14 Auditoria de carteiras no seed search: hash + contagem de
+       carteiras únicas (detecta colapso).
+✅ #15 Métricas 13/14/15: hits_13, hits_14, hits_15,
+       draws_with_14plus, draws_with_15 no backtest e ranking.
+✅ #16 p-valor: não zerar quando n_seeds=1; relatório mais claro.
+✅ #17 Versionamento e avisos atualizados.
 
 EVOLUÇÃO v50.2.0 → v50.2.1:
 ✅ #12 search_best_seeds: pesquisa de seeds por backtest temporal.
-       Gera carteira por seed (determinística via SeedSequence ou
-       lista explícita), avalia com backtest_portfolio sobre
-       hold-out temporal (ou test_draws fornecidos), retorna TOP-K
-       ordenado por métrica + audit com p-valor Bonferroni para
-       corrigir múltiplas comparações.
 
 EVOLUÇÃO v50.1.4 → v50.2.0:
 ✅ #7  Split treino/hold-out em select_mc_coverage (80/20).
@@ -24,6 +31,8 @@ AVISO MATEMÁTICO:
   3 jogos em sorteio justo → P(algum ≥ 12) ≈ 5% por concurso.
   Valide SEMPRE com backtest temporal em concursos reais +
   nulo condicionado ao mesmo pool (braço 0).
+  Seed search com métrica mean_hits ≈ 9,0 (esperado teórico) NÃO
+  demonstra vantagem; use hits_14 / draws_with_14plus / hits_15.
 """
 
 import numpy as np
@@ -638,8 +647,11 @@ def backtest_portfolio(portfolio, test_draws):
         return {'draws_with_win_rate': 0.0, 'n_test': 0, 'mean_hits': 0.0,
                 'roi': 0.0, 'roi_parcial': False, 'hits_14_15_excluidos': 0,
                 'premio_total': 0.0, 'custo_total': 0.0,
-                'hit_distribution': {}, 'draws_with_win': 0, 'n_success': 0}
+                'hit_distribution': {}, 'draws_with_win': 0, 'n_success': 0,
+                'hits_13': 0, 'hits_14': 0, 'hits_15': 0,
+                'draws_with_14plus': 0, 'draws_with_15': 0}
     n_success = draws_with_win = 0
+    draws_with_14plus = draws_with_15 = 0
     total_premio = 0.0
     roi_parcial = False
     hits_14_15_excluidos = 0
@@ -651,9 +663,12 @@ def backtest_portfolio(portfolio, test_draws):
         dm = BITMASK_CACHE.get_mask(draw['dezenas'])
         draw_premios = draw.get('premios') or {}
         hit_this = False
+        best_hits = 0
         for pm in portfolio_masks:
             hits = mask_intersection(pm, dm)
             all_hits.append(hits)
+            if hits > best_hits:
+                best_hits = hits
             if hits >= 11:
                 n_success += 1
                 hit_counts[hits] += 1
@@ -669,6 +684,10 @@ def backtest_portfolio(portfolio, test_draws):
                         hits_14_15_excluidos += 1
         if hit_this:
             draws_with_win += 1
+        if best_hits >= 14:
+            draws_with_14plus += 1
+        if best_hits >= 15:
+            draws_with_15 += 1
     rate = draws_with_win / len(test_draws)
     return {'draws_with_win_rate': rate, 'draws_with_win': draws_with_win,
             'n_test': len(test_draws), 'n_success': n_success,
@@ -677,7 +696,12 @@ def backtest_portfolio(portfolio, test_draws):
             'roi_parcial': roi_parcial,
             'hits_14_15_excluidos': hits_14_15_excluidos,
             'hit_distribution': hit_counts,
-            'mean_hits': float(np.mean(all_hits)) if all_hits else 0.0}
+            'mean_hits': float(np.mean(all_hits)) if all_hits else 0.0,
+            'hits_13': hit_counts.get(13, 0),
+            'hits_14': hit_counts.get(14, 0),
+            'hits_15': hit_counts.get(15, 0),
+            'draws_with_14plus': draws_with_14plus,
+            'draws_with_15': draws_with_15}
 
 
 # ============================================================
@@ -2109,9 +2133,13 @@ class PortfolioOptimizer:
                                            use_2for2=mc_use_2for2,
                                            split_holdout=mc_split_holdout)
         elif method == 'mc_multiseed_12':
+            # v50.2.2 #13: seed externa (se fornecida) controla o master_seed.
+            # Antes o parâmetro seed era ignorado e todas as execuções
+            # colapsavam no DEFAULT_MULTISEED_MASTER=20260101.
+            effective_master = int(seed) if seed is not None else mc_master_seed
             return self.select_mc_coverage_multiseed(
                 pool, n_games, threshold=12,
-                master_seed=mc_master_seed, n_seeds=mc_n_seeds,
+                master_seed=effective_master, n_seeds=mc_n_seeds,
                 n_draws=mc_n_draws, max_candidates=mc_max_candidates,
                 use_local_search=use_local_search,
                 use_2for2=mc_use_2for2)
@@ -2163,7 +2191,7 @@ class PortfolioOptimizer:
                 'from_pool': candidate_pool is not None}
 
     # ============================================================
-    # NEW v50.2.1 — #12: SEED SEARCH BY BACKTEST
+    # SEED SEARCH BY BACKTEST (v50.2.1 #12, corrigido v50.2.2 #13–#16)
     # ============================================================
     def search_best_seeds(self, n_games=5, n_seeds=20,
                           master_seed=DEFAULT_MULTISEED_MASTER,
@@ -2174,7 +2202,7 @@ class PortfolioOptimizer:
                           optimize_kwargs=None,
                           top_k=5, verbose=True):
         """
-        Pesquisa de seeds por backtest temporal (experimental). v50.2.1.
+        Pesquisa de seeds por backtest temporal. v50.2.2.
 
         Para cada seed determinística (via SeedSequence a partir de
         master_seed, ou lista explícita), gera uma carteira com
@@ -2182,30 +2210,39 @@ class PortfolioOptimizer:
           - test_draws fornecidos, ou
           - últimos test_frac × len(contests) concursos (hold-out temporal).
 
-        Ordena por `metric` (default 'mean_hits'; aceita também
-        'draws_with_win_rate', 'roi', 'n_success'). Retorna
-        (top_k_results, audit) onde cada result é:
-            {seed, portfolio, backtest, metric_value, mean_hits,
-             draws_with_win_rate, roi, n_success}
+        Ordena por `metric`. Métricas aceitas:
+          'mean_hits', 'draws_with_win_rate', 'roi', 'n_success',
+          'hits_13', 'hits_14', 'hits_15',
+          'draws_with_14plus', 'draws_with_15'.
+
+        Retorna (top_k_results, audit). Cada result contém:
+            seed, portfolio, portfolio_hash, backtest, metric_value,
+            mean_hits, draws_with_win_rate, roi, n_success,
+            hits_13, hits_14, hits_15, draws_with_14plus, draws_with_15.
 
         ⚠️ MÚLTIPLAS COMPARAÇÕES:
           Testar N seeds e escolher a melhor infla o desempenho
-          aparente sobre o test set. O audit reporta p_nominal e
-          p_bonferroni (= p_nom × N). Se p_bonferroni ≥ 0.05, o
-          "melhor seed" não é estatisticamente distinguível do
-          acaso dado o número de tentativas.
+          aparente. O audit reporta p_nominal e p_bonferroni.
+          Se p_bonferroni ≥ 0.05, o "melhor seed" não é
+          estatisticamente distinguível do acaso.
 
         ⚠️ DATA LEAKAGE:
           Se test_draws sobrepuser self.contests, o backtest será
-          otimista (o otimizador "viu" esses concursos). Para
-          avaliação honesta, forneça test_draws com 'concurso' fora
-          de self.contests, ou construa um PortfolioOptimizer
-          treinado só em contests não-teste.
+          otimista. Forneça test_draws fora de self.contests.
+
+        ⚠️ v50.2.2: quando method='mc_multiseed_12', a seed externa
+          agora controla o master_seed interno (correção #13).
         """
+        import hashlib as _hashlib
         if optimize_kwargs is None:
             optimize_kwargs = {}
-        if metric not in ('mean_hits', 'draws_with_win_rate', 'roi', 'n_success'):
-            raise ValueError(f"metric inválida: {metric}")
+        _VALID_METRICS = (
+            'mean_hits', 'draws_with_win_rate', 'roi', 'n_success',
+            'hits_13', 'hits_14', 'hits_15',
+            'draws_with_14plus', 'draws_with_15',
+        )
+        if metric not in _VALID_METRICS:
+            raise ValueError(f"metric inválida: {metric}. Use uma de {_VALID_METRICS}")
         if seeds is None:
             seeds = _derive_seeds(master_seed, n_seeds)
         seeds = [int(s) for s in seeds]
@@ -2233,7 +2270,12 @@ class PortfolioOptimizer:
         import io as _io
         import contextlib as _ctx
 
+        def _portfolio_hash(port):
+            key = tuple(tuple(sorted(g)) for g in sorted(tuple(sorted(g)) for g in port))
+            return _hashlib.sha1(repr(key).encode()).hexdigest()[:12]
+
         results = []
+        seen_hashes = {}
         t0 = time.time()
         for si, seed in enumerate(seeds, 1):
             if verbose:
@@ -2257,21 +2299,35 @@ class PortfolioOptimizer:
                 results.append({'seed': seed, 'error': str(e)})
                 continue
 
+            ph = _portfolio_hash(portfolio)
+            seen_hashes[ph] = seen_hashes.get(ph, 0) + 1
             bt = self.backtest(portfolio, test_draws)
             results.append({
                 'seed': seed,
                 'portfolio': portfolio,
+                'portfolio_hash': ph,
                 'backtest': bt,
                 'metric_value': float(bt[metric]),
                 'mean_hits': bt['mean_hits'],
                 'draws_with_win_rate': bt['draws_with_win_rate'],
                 'roi': bt['roi'],
                 'n_success': bt['n_success'],
+                'hits_13': bt.get('hits_13', 0),
+                'hits_14': bt.get('hits_14', 0),
+                'hits_15': bt.get('hits_15', 0),
+                'draws_with_14plus': bt.get('draws_with_14plus', 0),
+                'draws_with_15': bt.get('draws_with_15', 0),
             })
 
         valid = [r for r in results if 'error' not in r]
         if not valid:
             raise RuntimeError("Nenhuma seed produziu carteira válida")
+
+        n_unique_portfolios = len(seen_hashes)
+        if verbose and n_unique_portfolios < len(valid):
+            print(f"\n   ⚠️  COLAPSO DETECTADO: {n_unique_portfolios} carteiras "
+                  f"únicas em {len(valid)} seeds válidas "
+                  f"(hashes={dict(list(seen_hashes.items())[:5])}...)")
 
         valid.sort(key=lambda r: r['metric_value'], reverse=True)
 
@@ -2287,16 +2343,21 @@ class PortfolioOptimizer:
                 p_nom = 1.0
             p_bonf = min(1.0, p_nom * len(mv))
         else:
+            # v50.2.2 #16: com 1 seed não há comparação → p=1.0 (não 0.0)
             mu = sigma = best = float(mv[0])
-            z = p_nom = p_bonf = 0.0
+            z = 0.0
+            p_nom = 1.0
+            p_bonf = 1.0
 
         elapsed = time.time() - t0
         audit = {
-            'master_seed': master_seed if seeds else None,
+            'master_seed': master_seed,
             'seeds': seeds,
             'seeds_tested': len(seeds),
             'seeds_valid': len(valid),
             'seeds_failed': len(seeds) - len(valid),
+            'n_unique_portfolios': n_unique_portfolios,
+            'portfolio_hashes': dict(seen_hashes),
             'method': method,
             'metric': metric,
             'test_draws': len(test_draws),
@@ -2311,6 +2372,7 @@ class PortfolioOptimizer:
 
         if verbose:
             print(f"\n   📊 [seed-search] {len(valid)}/{len(seeds)} válidas "
+                  f"| carteiras únicas={n_unique_portfolios} "
                   f"em {elapsed:.1f}s")
             print(f"      métrica={metric} | μ={mu:.4f} σ={sigma:.4f} "
                   f"melhor={best:.4f} z={z:.2f}")
@@ -2320,8 +2382,10 @@ class PortfolioOptimizer:
             for i, r in enumerate(valid[:top_k], 1):
                 print(f"         {i}. seed={r['seed']} "
                       f"{metric}={r['metric_value']:.4f} "
+                      f"h13={r['hits_13']} h14={r['hits_14']} h15={r['hits_15']} "
+                      f"d14+={r['draws_with_14plus']} "
                       f"wins={r['draws_with_win_rate']:.4f} "
-                      f"roi={r['roi']:+.2f}% hits={r['mean_hits']:.2f}")
+                      f"hash={r['portfolio_hash']}")
 
         self._last_seed_search = audit
         return valid[:top_k], audit
@@ -2339,12 +2403,13 @@ def print_null_comparison(r, label="Carteira"):
 
 
 def print_seed_search_results(top, audit, label="Seed Search"):
-    """Formata e imprime o resultado de search_best_seeds()."""
+    """Formata e imprime o resultado de search_best_seeds(). v50.2.2"""
     if not top:
         print(f"\n⚠️ {label}: sem resultados")
         return
     print(f"\n🏆 SEED SEARCH — {label}")
     print(f"   válidas={audit['seeds_valid']}/{audit['seeds_tested']} "
+          f"únicas={audit.get('n_unique_portfolios', '?')} "
           f"método={audit.get('method','?')} métrica={audit['metric']} "
           f"test_draws={audit['test_draws']}")
     print(f"   μ={audit['metric_mean']:.4f} σ={audit['metric_std']:.4f} "
@@ -2352,12 +2417,17 @@ def print_seed_search_results(top, audit, label="Seed Search"):
     sig = "🔍" if audit['p_bonferroni'] < 0.05 else "⚠️"
     print(f"   p_nom={audit['p_nominal']:.4f} "
           f"p_bonf={audit['p_bonferroni']:.4f} {sig}")
+    if audit.get('n_unique_portfolios', 999) < audit.get('seeds_valid', 0):
+        print(f"   ⚠️  COLAPSO: só {audit['n_unique_portfolios']} carteiras "
+              f"distintas em {audit['seeds_valid']} seeds")
     print(f"   TOP-{len(top)}:")
     for i, r in enumerate(top, 1):
         print(f"   {i:2d}. seed={r['seed']:>10d} "
               f"{audit['metric']}={r['metric_value']:.4f} "
+              f"h13={r.get('hits_13',0)} h14={r.get('hits_14',0)} "
+              f"h15={r.get('hits_15',0)} d14+={r.get('draws_with_14plus',0)} "
               f"wins={r['draws_with_win_rate']:.4f} "
-              f"roi={r['roi']:+.2f}% hits={r['mean_hits']:.2f}")
+              f"roi={r['roi']:+.2f}% hash={r.get('portfolio_hash','?')}")
 
 
 # ============================================================
@@ -2470,11 +2540,11 @@ def _ask_optional_int_list(prompt):
 
 
 # ============================================================
-# PRE-PUBLICATION TESTS (29 em v50.2.1; 28 em v50.2.0; 24 em v50.1.4)
+# PRE-PUBLICATION TESTS (30 em v50.2.2; 29 em v50.2.1; 28 em v50.2.0)
 # ============================================================
 def run_pre_publication_tests(contests):
     print("\n" + "=" * 70)
-    print("🧪 PRE-PUBLICATION TESTS v50.2.1")
+    print("🧪 PRE-PUBLICATION TESTS v50.2.2")
     print("=" * 70)
     results = []
 
@@ -2953,11 +3023,63 @@ def run_pre_publication_tests(contests):
             verbose=False)
         ok = (len(top_ss) >= 1 and 'p_bonferroni' in audit_ss
               and 'seeds_tested' in audit_ss and 'metric_best' in audit_ss
-              and audit_ss['seeds_tested'] == 3)
+              and audit_ss['seeds_tested'] == 3
+              and 'n_unique_portfolios' in audit_ss)
         results.append(("search_best_seeds_basic", ok,
-                        f"n={len(top_ss)} p_bonf={audit_ss.get('p_bonferroni', 0):.3f}"))
+                        f"n={len(top_ss)} unique={audit_ss.get('n_unique_portfolios')} "
+                        f"p_bonf={audit_ss.get('p_bonferroni', 0):.3f}"))
     except Exception as e:
         results.append(("search_best_seeds_basic", False, str(e)[:60]))
+
+    # 29. v50.2.2 — #13 seed externa controla multiseed (não colapsa)
+    try:
+        opt_ind = PortfolioOptimizer(contests, use_criteria=False, filter_history=False)
+        pool_ind = opt_ind.generate_pool(40, seed=41)
+        # Duas seeds externas diferentes → carteiras devem diferir
+        p_a = opt_ind.optimize(5, method='mc_multiseed_12',
+                               candidate_pool=pool_ind, seed=111,
+                               mc_n_seeds=3, mc_n_draws=200,
+                               mc_max_candidates=40,
+                               apply_history_filter=False)
+        p_b = opt_ind.optimize(5, method='mc_multiseed_12',
+                               candidate_pool=pool_ind, seed=999,
+                               mc_n_seeds=3, mc_n_draws=200,
+                               mc_max_candidates=40,
+                               apply_history_filter=False)
+        set_a = {tuple(sorted(g)) for g in p_a}
+        set_b = {tuple(sorted(g)) for g in p_b}
+        different = set_a != set_b
+        # Mesma seed → mesmas carteiras (reprodutibilidade)
+        p_a2 = opt_ind.optimize(5, method='mc_multiseed_12',
+                                candidate_pool=pool_ind, seed=111,
+                                mc_n_seeds=3, mc_n_draws=200,
+                                mc_max_candidates=40,
+                                apply_history_filter=False)
+        set_a2 = {tuple(sorted(g)) for g in p_a2}
+        same = set_a == set_a2
+        ok = different and same and len(p_a) == 5 and len(p_b) == 5
+        results.append(("multiseed_seed_independence", ok,
+                        f"diff={different} repro={same}"))
+    except Exception as e:
+        results.append(("multiseed_seed_independence", False, str(e)[:60]))
+
+    # 30. v50.2.2 — métricas 14/15 no backtest
+    try:
+        g_test = list(range(1, 16))
+        draws_m = [
+            {'dezenas': list(range(1, 15)) + [25]},   # 14 hits
+            {'dezenas': list(range(1, 16))},           # 15 hits
+            {'dezenas': list(range(1, 13)) + [20, 21, 22]},  # 12 hits
+        ]
+        bt_m = backtest_portfolio([g_test], draws_m)
+        ok = (bt_m['hits_14'] == 1 and bt_m['hits_15'] == 1
+              and bt_m['draws_with_14plus'] == 2
+              and bt_m['draws_with_15'] == 1)
+        results.append(("hits_14_15_metrics", ok,
+                        f"h14={bt_m['hits_14']} h15={bt_m['hits_15']} "
+                        f"d14+={bt_m['draws_with_14plus']} d15={bt_m['draws_with_15']}"))
+    except Exception as e:
+        results.append(("hits_14_15_metrics", False, str(e)[:60]))
 
     # --- Sumário ---
     passed = sum(1 for _, ok, _ in results if ok)
@@ -2974,7 +3096,7 @@ def run_pre_publication_tests(contests):
 # ============================================================
 def main():
     print("=" * 70)
-    print("LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL v50.2.1")
+    print("LABORATÓRIO DE ANÁLISE ESTRUTURAL DA LOTOFÁCIL v50.2.2")
     print("=" * 70)
 
     contests = load_all_contests() or []
@@ -3086,11 +3208,22 @@ def main():
                 n_seeds = int(input("n_seeds [20]: ").strip() or "20")
             except ValueError:
                 n_seeds = 20
-            metric = input("metric [mean_hits] (mean_hits/wins/roi/n_success): ").strip() or 'mean_hits'
-            metric_map = {'mean_hits': 'mean_hits',
-                          'wins': 'draws_with_win_rate',
-                          'roi': 'roi',
-                          'n_success': 'n_success'}
+            metric = input(
+                "metric [mean_hits]\n"
+                "  (mean_hits/wins/roi/n_success/hits_13/hits_14/hits_15/"
+                "draws_with_14plus/draws_with_15): "
+            ).strip() or 'mean_hits'
+            metric_map = {
+                'mean_hits': 'mean_hits',
+                'wins': 'draws_with_win_rate',
+                'roi': 'roi',
+                'n_success': 'n_success',
+                'hits_13': 'hits_13',
+                'hits_14': 'hits_14',
+                'hits_15': 'hits_15',
+                'draws_with_14plus': 'draws_with_14plus',
+                'draws_with_15': 'draws_with_15',
+            }
             metric = metric_map.get(metric, metric)
             top_ss, audit_ss = opt.search_best_seeds(
                 n_games=n_games, n_seeds=n_seeds,
